@@ -95,6 +95,32 @@ pub enum ConfigValidationError {
     },
 }
 
+/// 当前活动的代理核心引擎类型。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreEngine {
+    #[default]
+    Mihomo,
+    Meow,
+}
+
+impl CoreEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mihomo => "mihomo",
+            Self::Meow => "meow",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mihomo" => Some(Self::Mihomo),
+            "meow" => Some(Self::Meow),
+            _ => None,
+        }
+    }
+}
+
 /// 核心进程与用户组配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -103,6 +129,16 @@ pub struct CoreConfig {
     pub box_user_group: String,
     pub tun_device: String,
     pub mihomo_dns_forward: bool,
+    /// `mihomo` 进程 `GOGC` 环境变量（`0` 表示不注入，走 Go 默认值）。
+    pub mihomo_gogc: u32,
+    /// `mihomo` 进程 `GOMEMLIMIT` 上限（单位 MiB，`0` 表示不注入）。
+    pub mihomo_memlimit_mib: u32,
+    /// 当前活动的代理核心引擎（`mihomo` 或 `meow`）。
+    pub engine: CoreEngine,
+    /// `meow-rs` 静态核心二进制路径。
+    pub meow_bin_path: String,
+    /// 异常崩溃或探针失败时的默认回滚引擎。
+    pub fallback_engine: CoreEngine,
 }
 
 impl Default for CoreConfig {
@@ -112,6 +148,11 @@ impl Default for CoreConfig {
             box_user_group: "root:net_admin".to_string(),
             tun_device: "Meta".to_string(),
             mihomo_dns_forward: true,
+            mihomo_gogc: 35,
+            mihomo_memlimit_mib: 96,
+            engine: CoreEngine::Mihomo,
+            meow_bin_path: "/data/adb/box_bll/bin/meow".to_string(),
+            fallback_engine: CoreEngine::Mihomo,
         }
     }
 }
@@ -365,6 +406,23 @@ impl SurfdConfig {
         validate_user_group(&self.core.box_user_group)?;
         validate_safe_token("core.tun_device", &self.core.tun_device, false)?;
 
+        if self.core.mihomo_gogc != 0 && !(10..=1000).contains(&self.core.mihomo_gogc) {
+            return Err(ConfigValidationError::InvalidFieldValue {
+                field: "core.mihomo_gogc",
+                value: self.core.mihomo_gogc.to_string(),
+                reason: "必须为 0（不注入）或在 10..=1000 之间",
+            });
+        }
+        if self.core.mihomo_memlimit_mib != 0
+            && !(32..=4096).contains(&self.core.mihomo_memlimit_mib)
+        {
+            return Err(ConfigValidationError::InvalidFieldValue {
+                field: "core.mihomo_memlimit_mib",
+                value: self.core.mihomo_memlimit_mib.to_string(),
+                reason: "必须为 0（不注入）或在 32..=4096 MiB 之间",
+            });
+        }
+
         for (field, port) in [
             ("ports.redir_port", self.ports.redir_port),
             ("ports.tproxy_port", self.ports.tproxy_port),
@@ -421,6 +479,7 @@ impl SurfdConfig {
             validate_safe_token("proxy.gid_list", gid, false)?;
         }
 
+        validate_abs_path("core.meow_bin_path", &self.core.meow_bin_path)?;
         validate_abs_path("paths.box_path", &self.paths.box_path)?;
         validate_abs_path("paths.bin_path", &self.paths.bin_path)?;
         validate_abs_path("paths.run_path", &self.paths.run_path)?;
@@ -693,5 +752,100 @@ mod tests {
 
         let warnings = cfg.validate().expect("仅冲突提示不应阻断");
         assert!(warnings.iter().any(|w| w.code == "W_TUN_BYPASS_CONFLICT"));
+    }
+
+    #[test]
+    fn mihomo_memory_tuning_defaults_compat_and_validation() {
+        let cfg = SurfdConfig::default();
+        assert_eq!(cfg.core.mihomo_gogc, 35);
+        assert_eq!(cfg.core.mihomo_memlimit_mib, 96);
+
+        // 旧版 surfd.toml 不含新字段时应自动回填默认值
+        let legacy_toml = r#"
+[core]
+bin_name = "clash"
+box_user_group = "root:net_admin"
+tun_device = "Meta"
+mihomo_dns_forward = true
+"#;
+        let (parsed, warnings) =
+            SurfdConfig::from_toml_str(legacy_toml).expect("旧版配置应兼容解析");
+        assert!(warnings.is_empty());
+        assert_eq!(parsed.core.mihomo_gogc, 35);
+        assert_eq!(parsed.core.mihomo_memlimit_mib, 96);
+
+        // 0 表示不注入，应通过校验
+        let mut disabled = SurfdConfig::default();
+        disabled.core.mihomo_gogc = 0;
+        disabled.core.mihomo_memlimit_mib = 0;
+        disabled.validate().expect("0 应允许表示不注入");
+
+        // 合法区间内应通过校验
+        let mut valid = SurfdConfig::default();
+        valid.core.mihomo_gogc = 100;
+        valid.core.mihomo_memlimit_mib = 128;
+        valid.validate().expect("合法区间应通过校验");
+
+        // 过小的 GOGC 应被拒绝
+        let mut low_gogc = SurfdConfig::default();
+        low_gogc.core.mihomo_gogc = 5;
+        assert!(matches!(
+            low_gogc.validate(),
+            Err(ConfigValidationError::InvalidFieldValue {
+                field: "core.mihomo_gogc",
+                ..
+            })
+        ));
+
+        // 过小的 GOMEMLIMIT 应被拒绝
+        let mut low_mem = SurfdConfig::default();
+        low_mem.core.mihomo_memlimit_mib = 16;
+        assert!(matches!(
+            low_mem.validate(),
+            Err(ConfigValidationError::InvalidFieldValue {
+                field: "core.mihomo_memlimit_mib",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn core_engine_defaults_roundtrip_and_path_validation() {
+        assert_eq!(CoreEngine::Mihomo.as_str(), "mihomo");
+        assert_eq!(CoreEngine::Meow.as_str(), "meow");
+        assert_eq!(CoreEngine::parse_str("Meow"), Some(CoreEngine::Meow));
+        assert_eq!(CoreEngine::parse_str("mihomo"), Some(CoreEngine::Mihomo));
+        assert_eq!(CoreEngine::parse_str("unknown"), None);
+
+        let mut cfg = SurfdConfig::default();
+        assert_eq!(cfg.core.engine, CoreEngine::Mihomo);
+        assert_eq!(cfg.core.fallback_engine, CoreEngine::Mihomo);
+        assert_eq!(cfg.core.meow_bin_path, "/data/adb/box_bll/bin/meow");
+
+        cfg.core.engine = CoreEngine::Meow;
+        let toml_text = cfg.to_toml_string().expect("序列化应成功");
+        let (parsed, _) = SurfdConfig::from_toml_str(&toml_text).expect("解析应成功");
+        assert_eq!(parsed.core.engine, CoreEngine::Meow);
+        assert_eq!(parsed.core.bin_name, "clash");
+
+        let mut bad_path = SurfdConfig::default();
+        bad_path.core.meow_bin_path = "relative/meow".to_string();
+        assert!(matches!(
+            bad_path.validate(),
+            Err(ConfigValidationError::InvalidFieldValue {
+                field: "core.meow_bin_path",
+                ..
+            })
+        ));
+
+        let mut traversal = SurfdConfig::default();
+        traversal.core.meow_bin_path = "/data/adb/../bin/meow".to_string();
+        assert!(matches!(
+            traversal.validate(),
+            Err(ConfigValidationError::InvalidFieldValue {
+                field: "core.meow_bin_path",
+                ..
+            })
+        ));
     }
 }

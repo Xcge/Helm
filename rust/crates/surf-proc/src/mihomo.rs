@@ -1,25 +1,76 @@
 //! `ProxyCore` 抽象、`MihomoCore` 进程生命周期监督、`MihomoValidator`（`-t` 预检）与退避监督器。
 
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{getuid, kill_process, setrlimit, Pid, Resource, Rlimit, Signal};
-use surf_config::{ConfigValidator, SurfdConfig};
+use surf_config::{ConfigValidator, CoreEngine, SurfdConfig};
 use surf_proto::CoreState;
 use thiserror::Error;
 
 use crate::api_client::{MihomoApiClient, MihomoEndpoint};
+use crate::config_translate::{translate_clash_yaml_for_meow, TranslateOptions};
 use crate::log_rotator::RotatingLog;
 use crate::proc_scan::{
     classify_port_occupier, find_core_pids, process_has_socket_fd, read_proc_comm, read_proc_info,
     resolve_user_group, scan_port_occupiers, PortAction, ALLOWED_CORE_COMMS,
 };
+
+/// `cache.db` 自动重建阈值（超过 32 MiB 时启动前清理，防止 bbolt 长期单调膨胀）。
+pub const MAX_CACHE_DB_BYTES: u64 = 32 * 1024 * 1024;
+/// 当 `meow` 二进制未打 G6 补丁时触发兜底转译的提示文案。
+pub const MEOW_REJECT_FALLBACK_WARNING: &str =
+    "检测到未支持 type: reject 的 meow 二进制，已自动启用兜底转译";
+
+static TEMP_TRANSLATE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 根据活动引擎返回对应的核心可执行文件路径。
+pub fn core_bin_path(cfg: &SurfdConfig, engine: CoreEngine) -> PathBuf {
+    match engine {
+        CoreEngine::Mihomo => PathBuf::from(&cfg.paths.bin_path),
+        CoreEngine::Meow => PathBuf::from(&cfg.core.meow_bin_path),
+    }
+}
+
+/// 根据活动引擎返回 `(stdout_log, stderr_log)` 路径。
+pub fn core_log_paths(cfg: &SurfdConfig, engine: CoreEngine) -> (PathBuf, PathBuf) {
+    let run_dir = PathBuf::from(&cfg.paths.run_path);
+    match engine {
+        CoreEngine::Mihomo => (
+            run_dir.join(format!("{}.log", cfg.core.bin_name)),
+            run_dir.join(format!("error_{}.log", cfg.core.bin_name)),
+        ),
+        CoreEngine::Meow => (run_dir.join("meow.log"), run_dir.join("error_meow.log")),
+    }
+}
+
+/// 校验路径为存在的普通文件且具备可执行权限位（`0o111`）。
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+}
+
+/// 若工作目录下的 `cache.db` 为普通文件且体积超过 `max_bytes`，则删除以便核心重建。
+/// 清理失败不阻断启动，返回是否实际删除。
+pub fn cleanup_oversized_cache_db(work_dir: &Path, max_bytes: u64) -> bool {
+    let cache_path = work_dir.join("cache.db");
+    let Ok(meta) = fs::metadata(&cache_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() <= max_bytes {
+        return false;
+    }
+    fs::remove_file(&cache_path).is_ok()
+}
 
 /// 核心进程管理错误类型。
 #[derive(Debug, Error)]
@@ -75,58 +126,208 @@ pub trait ProxyCore {
     fn is_healthy(&self) -> bool;
 }
 
-/// 实现 [`surf_config::ConfigValidator`] 的 `mihomo -t` 预检器，可直接注入 `ConfigTxManager`。
+/// 实现 [`surf_config::ConfigValidator`] 的双核 `-t` 预检器，可直接注入 `ConfigTxManager`。
 #[derive(Debug, Clone)]
 pub struct MihomoValidator {
+    engine: CoreEngine,
     bin_path: PathBuf,
     work_dir: PathBuf,
 }
 
 impl MihomoValidator {
     pub fn new(bin_path: impl Into<PathBuf>, work_dir: impl Into<PathBuf>) -> Self {
+        Self::for_engine(CoreEngine::Mihomo, bin_path, work_dir)
+    }
+
+    pub fn for_engine(
+        engine: CoreEngine,
+        bin_path: impl Into<PathBuf>,
+        work_dir: impl Into<PathBuf>,
+    ) -> Self {
         Self {
+            engine,
             bin_path: bin_path.into(),
             work_dir: work_dir.into(),
         }
     }
 
     pub fn from_config(cfg: &SurfdConfig) -> Self {
+        Self::from_config_for_engine(cfg, cfg.core.engine)
+    }
+
+    pub fn from_config_for_engine(cfg: &SurfdConfig, engine: CoreEngine) -> Self {
         let work_dir = PathBuf::from(&cfg.paths.box_path).join(&cfg.core.bin_name);
-        Self::new(&cfg.paths.bin_path, work_dir)
+        Self::for_engine(engine, core_bin_path(cfg, engine), work_dir)
+    }
+
+    /// 执行带可选超时保护的 `-t` 离线预检；在 `CoreEngine::Meow` 模式下自动对输入配置执行无损转译。
+    pub fn validate_with_timeout(
+        &self,
+        staged_path: &Path,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<String>, String> {
+        if !self.bin_path.exists() {
+            return Err(format!("核心二进制不存在：{}", self.bin_path.display()));
+        }
+
+        match self.engine {
+            CoreEngine::Mihomo => {
+                run_core_check_cmd(&self.bin_path, &self.work_dir, staged_path, timeout)?;
+                Ok(Vec::new())
+            }
+            CoreEngine::Meow => {
+                let raw = fs::read_to_string(staged_path)
+                    .map_err(|e| format!("读取待预检配置 `{}` 失败：{e}", staged_path.display()))?;
+                let primary = translate_clash_yaml_for_meow(&raw, TranslateOptions::default());
+                let primary_tmp = TempTranslateFile::write_near(staged_path, &primary.yaml)?;
+                match run_core_check_cmd(
+                    &self.bin_path,
+                    &self.work_dir,
+                    primary_tmp.path(),
+                    timeout,
+                ) {
+                    Ok(()) => Ok(Vec::new()),
+                    Err(first_err) if first_err.contains("unsupported proxy type: reject") => {
+                        let fallback = translate_clash_yaml_for_meow(
+                            &raw,
+                            TranslateOptions {
+                                strip_reject_proxies: true,
+                            },
+                        );
+                        let fallback_tmp =
+                            TempTranslateFile::write_near(staged_path, &fallback.yaml)?;
+                        run_core_check_cmd(
+                            &self.bin_path,
+                            &self.work_dir,
+                            fallback_tmp.path(),
+                            timeout,
+                        )?;
+                        Ok(vec![MEOW_REJECT_FALLBACK_WARNING.to_string()])
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
     }
 }
 
 impl ConfigValidator for MihomoValidator {
     fn validate(&self, staged_path: &Path) -> Result<Vec<String>, String> {
-        if !self.bin_path.exists() {
-            return Err(format!("核心二进制不存在：{}", self.bin_path.display()));
-        }
-        let output = Command::new(&self.bin_path)
-            .arg("-t")
-            .arg("-d")
-            .arg(&self.work_dir)
-            .arg("-f")
-            .arg(staged_path)
-            .output()
-            .map_err(|e| format!("执行 `{}` -t 失败：{e}", self.bin_path.display()))?;
-
-        if output.status.success() {
-            return Ok(Vec::new());
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = [stderr.trim(), stdout.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" | ");
-        Err(if detail.is_empty() {
-            format!("mihomo -t 返回非零退出码：{}", output.status)
-        } else {
-            detail
-        })
+        self.validate_with_timeout(staged_path, Some(Duration::from_secs(15)))
     }
+}
+
+struct TempTranslateFile {
+    path: PathBuf,
+}
+
+impl TempTranslateFile {
+    fn write_near(staged_path: &Path, content: &str) -> Result<Self, String> {
+        let seq = TEMP_TRANSLATE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = staged_path
+            .parent()
+            .filter(|p| p.exists())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!(".meow_check_{}_{seq}.yaml", std::process::id()));
+        fs::write(&path, content)
+            .map_err(|e| format!("写入 meow 预检临时配置 `{}` 失败：{e}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTranslateFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn run_core_check_cmd(
+    bin_path: &Path,
+    work_dir: &Path,
+    cfg_path: &Path,
+    timeout: Option<Duration>,
+) -> Result<(), String> {
+    let mut child = Command::new(bin_path)
+        .arg("-t")
+        .arg("-d")
+        .arg(work_dir)
+        .arg("-f")
+        .arg(cfg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("执行 `{}` -t 失败：{e}", bin_path.display()))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let status = if let Some(limit) = timeout {
+        let deadline = Instant::now() + limit;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(format!("核心 `-t` 预检超时（>{}ms）", limit.as_millis()));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("等待核心 `-t` 退出失败：{e}"));
+                }
+            }
+        }
+    } else {
+        child
+            .wait()
+            .map_err(|e| format!("等待核心 `-t` 退出失败：{e}"))?
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if status.success() {
+        return Ok(());
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let detail = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Err(if detail.is_empty() {
+        format!("核心 `-t` 返回非零退出码：{status}")
+    } else {
+        detail
+    })
 }
 
 /// 退避重启监督器：连续异常崩溃达到上限（默认 3 次）后通知上层触发 `disarm()` 防断网兜底。
@@ -170,7 +371,7 @@ impl RestartSupervisor {
     }
 }
 
-/// `mihomo` / `clash` 代理核心生产管理器。
+/// `mihomo` / `meow` 双核代理核心生产管理器。
 #[derive(Debug)]
 pub struct MihomoCore {
     cfg: SurfdConfig,
@@ -178,6 +379,7 @@ pub struct MihomoCore {
     proc_root: PathBuf,
     startup_timeout: Duration,
     check_ports_before_start: bool,
+    meow_strip_reject: bool,
 }
 
 impl MihomoCore {
@@ -188,6 +390,7 @@ impl MihomoCore {
             proc_root: PathBuf::from("/proc"),
             startup_timeout: Duration::from_secs(8),
             check_ports_before_start: true,
+            meow_strip_reject: false,
         }
     }
 
@@ -225,8 +428,74 @@ impl MihomoCore {
         PathBuf::from(&self.cfg.paths.box_path).join(&self.cfg.core.bin_name)
     }
 
+    pub fn active_engine(&self) -> CoreEngine {
+        self.cfg.core.engine
+    }
+
+    pub fn active_bin_path(&self) -> PathBuf {
+        core_bin_path(&self.cfg, self.cfg.core.engine)
+    }
+
     pub fn config_yaml_path(&self) -> PathBuf {
         self.work_dir().join("config.yaml")
+    }
+
+    pub fn meow_runtime_yaml_path(&self) -> PathBuf {
+        PathBuf::from(&self.cfg.paths.run_path).join("meow.runtime.yaml")
+    }
+
+    pub fn stdout_log_path(&self) -> PathBuf {
+        core_log_paths(&self.cfg, self.cfg.core.engine).0
+    }
+
+    pub fn stderr_log_path(&self) -> PathBuf {
+        core_log_paths(&self.cfg, self.cfg.core.engine).1
+    }
+
+    pub fn set_meow_strip_reject(&mut self, strip: bool) {
+        self.meow_strip_reject = strip;
+    }
+
+    /// 准备当前活动核心实际消费的配置路径：
+    /// - `Mihomo`：直接返回 `box_bll/clash/config.yaml`；
+    /// - `Meow`：基于 `config.yaml` 无损转译并原子写入 `run/meow.runtime.yaml`（绝不修改原配置）。
+    pub fn prepare_effective_config(&self) -> Result<PathBuf, ProcError> {
+        let src = self.config_yaml_path();
+        match self.cfg.core.engine {
+            CoreEngine::Mihomo => Ok(src),
+            CoreEngine::Meow => {
+                let raw = fs::read_to_string(&src)?;
+                let translated = translate_clash_yaml_for_meow(
+                    &raw,
+                    TranslateOptions {
+                        strip_reject_proxies: self.meow_strip_reject,
+                    },
+                );
+                let run_dir = PathBuf::from(&self.cfg.paths.run_path);
+                fs::create_dir_all(&run_dir)?;
+                surf_config::harden_dir_permissions(
+                    &run_dir,
+                    0o750,
+                    Some(surf_config::NET_ADMIN_GID),
+                );
+                let target = self.meow_runtime_yaml_path();
+                let seq = TEMP_TRANSLATE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = run_dir.join(format!(".meow.runtime.{}.{seq}.tmp", std::process::id()));
+                {
+                    let mut f = File::create(&tmp)?;
+                    f.write_all(translated.yaml.as_bytes())?;
+                    f.sync_all()?;
+                }
+                surf_config::harden_file_permissions(&tmp, 0o640, Some(surf_config::NET_ADMIN_GID));
+                fs::rename(&tmp, &target)?;
+                surf_config::harden_file_permissions(
+                    &target,
+                    0o640,
+                    Some(surf_config::NET_ADMIN_GID),
+                );
+                Ok(target)
+            }
+        }
     }
 
     pub fn controller_socket_path(&self) -> PathBuf {
@@ -289,6 +558,16 @@ impl MihomoCore {
         Ok(())
     }
 
+    fn expected_comm_matches(&self, comm: &str) -> bool {
+        let trimmed = comm.trim();
+        match self.cfg.core.engine {
+            CoreEngine::Mihomo => {
+                trimmed == self.cfg.core.bin_name || trimmed == "clash" || trimmed == "mihomo"
+            }
+            CoreEngine::Meow => trimmed == "meow",
+        }
+    }
+
     fn active_pid(&self) -> Option<u32> {
         if let Some(child) = &self.child {
             return Some(child.id());
@@ -296,13 +575,17 @@ impl MihomoCore {
         if let Ok(raw) = fs::read_to_string(&self.cfg.paths.pid_file) {
             if let Ok(pid) = raw.trim().parse::<u32>() {
                 if let Some(comm) = read_proc_comm(&self.proc_root, pid) {
-                    if comm == self.cfg.core.bin_name {
+                    if self.expected_comm_matches(&comm) {
                         return Some(pid);
                     }
                 }
             }
         }
-        find_core_pids(&self.proc_root, &self.cfg.core.bin_name)
+        let lookup_name = match self.cfg.core.engine {
+            CoreEngine::Mihomo => self.cfg.core.bin_name.as_str(),
+            CoreEngine::Meow => "meow",
+        };
+        find_core_pids(&self.proc_root, lookup_name)
             .into_iter()
             .next()
     }
@@ -321,8 +604,9 @@ impl ProxyCore for MihomoCore {
             return Err(ProcError::UnsupportedCore(self.cfg.core.bin_name.clone()));
         }
 
-        let bin_path = PathBuf::from(&self.cfg.paths.bin_path);
-        if !bin_path.exists() {
+        let engine = self.cfg.core.engine;
+        let bin_path = self.active_bin_path();
+        if !is_executable_file(&bin_path) {
             return Err(ProcError::BinaryNotFound(bin_path));
         }
 
@@ -334,14 +618,22 @@ impl ProxyCore for MihomoCore {
             self.child = None;
         }
 
-        // 1. 启动前预检 config.yaml
+        // 1. 启动前预检 config.yaml（Meow 模式下自动转译并探测是否需兜底剥离 type: reject）
         let cfg_yaml = self.config_yaml_path();
-        self.validate_config(&cfg_yaml)?;
+        let warnings = self.validate_config(&cfg_yaml)?;
+        if engine == CoreEngine::Meow {
+            self.meow_strip_reject = warnings.iter().any(|w| w == MEOW_REJECT_FALLBACK_WARNING);
+        }
 
         // 2. 安全端口冲突检查（绝不盲杀未知进程）
         self.ensure_ports_free()?;
 
-        // 3. 准备运行目录、UDS 目录与日志输出文件
+        // 2.5 Mihomo 模式若 cache.db 超过 32 MiB 则启动前自动清理重建，防止 mmap RSS 单调膨胀
+        if engine == CoreEngine::Mihomo {
+            let _ = cleanup_oversized_cache_db(&self.work_dir(), MAX_CACHE_DB_BYTES);
+        }
+
+        // 3. 准备运行目录、UDS 目录、派生配置与日志输出文件
         let run_dir = PathBuf::from(&self.cfg.paths.run_path);
         fs::create_dir_all(&run_dir)?;
         surf_config::harden_dir_permissions(&run_dir, 0o750, Some(surf_config::NET_ADMIN_GID));
@@ -358,17 +650,38 @@ impl ProxyCore for MihomoCore {
 
         Self::raise_nofile_limit();
 
-        let stdout_log_path = run_dir.join(format!("{}.log", self.cfg.core.bin_name));
-        let stderr_log_path = run_dir.join(format!("error_{}.log", self.cfg.core.bin_name));
+        let (stdout_log_path, stderr_log_path) = core_log_paths(&self.cfg, engine);
         let max_log_bytes = self.cfg.logging.max_file_bytes.max(64 * 1024);
         let max_log_files = self.cfg.logging.max_files.max(1);
 
         let mut cmd = Command::new(&bin_path);
-        cmd.arg("-d")
-            .arg(self.work_dir())
-            .arg("-ext-ctl-unix")
-            .arg(&ctl_sock)
-            .stdin(Stdio::null())
+        match engine {
+            CoreEngine::Mihomo => {
+                cmd.arg("-d")
+                    .arg(self.work_dir())
+                    .arg("-ext-ctl-unix")
+                    .arg(&ctl_sock);
+                if self.cfg.core.mihomo_gogc > 0 {
+                    cmd.env("GOGC", self.cfg.core.mihomo_gogc.to_string());
+                }
+                if self.cfg.core.mihomo_memlimit_mib > 0 {
+                    cmd.env(
+                        "GOMEMLIMIT",
+                        format!("{}MiB", self.cfg.core.mihomo_memlimit_mib),
+                    );
+                }
+            }
+            CoreEngine::Meow => {
+                let runtime_yaml = self.prepare_effective_config()?;
+                cmd.arg("-d")
+                    .arg(self.work_dir())
+                    .arg("-f")
+                    .arg(&runtime_yaml)
+                    .arg("--ext-ctl-unix")
+                    .arg(&ctl_sock);
+            }
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -386,6 +699,11 @@ impl ProxyCore for MihomoCore {
         }
         let pid = child.id();
         let _ = fs::write(&self.cfg.paths.pid_file, format!("{pid}\n"));
+        surf_config::harden_file_permissions(
+            Path::new(&self.cfg.paths.pid_file),
+            0o640,
+            Some(surf_config::NET_ADMIN_GID),
+        );
 
         // 4. 等待 UDS 就绪或 /proc/<pid>/fd 出现 socket，期间检测是否早退
         let deadline = Instant::now() + self.startup_timeout;
@@ -427,7 +745,7 @@ impl ProxyCore for MihomoCore {
             if let Some(raw_pid) = Pid::from_raw(pid as i32) {
                 let _ = kill_process(raw_pid, Signal::TERM);
             }
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 if child.try_wait()?.is_some() {
                     break;
@@ -440,7 +758,7 @@ impl ProxyCore for MihomoCore {
                 thread::sleep(Duration::from_millis(50));
             }
         } else if let Some(pid) = self.active_pid() {
-            terminate_pid_gracefully(&self.proc_root, pid, Duration::from_secs(2))?;
+            terminate_pid_gracefully(&self.proc_root, pid, Duration::from_secs(3))?;
         }
 
         let _ = fs::remove_file(&self.cfg.paths.pid_file);
@@ -663,5 +981,226 @@ sleep 30
         sup.record_healthy();
         assert_eq!(sup.consecutive_failures(), 0);
         assert_eq!(sup.record_failure(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn mihomo_core_injects_go_memory_env_without_godebug() {
+        let dir = tempdir().expect("创建临时目录应成功");
+        let env_dump = dir.path().join("env_dump.txt");
+        let script_path = dir.path().join("clash");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-t" ]; then
+  exit 0
+fi
+printf "GOGC=%s\nGOMEMLIMIT=%s\nGODEBUG=%s\n" "${{GOGC:-<unset>}}" "${{GOMEMLIMIT:-<unset>}}" "${{GODEBUG:-<unset>}}" > "{dump}"
+sock=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-ext-ctl-unix" ]; then
+    sock="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+[ -n "$sock" ] && touch "$sock"
+trap 'exit 0' TERM INT
+sleep 30
+"#,
+            dump = env_dump.display()
+        );
+        fs::write(&script_path, script).expect("写入模拟脚本应成功");
+        let mut perms = fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).unwrap();
+
+        let clash_dir = dir.path().join("clash_box").join("clash");
+        let run_dir = dir.path().join("run");
+        fs::create_dir_all(&clash_dir).unwrap();
+        fs::write(clash_dir.join("config.yaml"), "mixed-port: 7890\n").unwrap();
+
+        let mut cfg = SurfdConfig::default();
+        cfg.paths.box_path = dir.path().join("clash_box").to_string_lossy().into_owned();
+        cfg.paths.bin_path = script_path.to_string_lossy().into_owned();
+        cfg.paths.run_path = run_dir.to_string_lossy().into_owned();
+        cfg.paths.pid_file = run_dir.join("clash.pid").to_string_lossy().into_owned();
+        cfg.ipc.mihomo_controller_unix = run_dir.join("mihomo.sock").to_string_lossy().into_owned();
+
+        // 1. 默认配置应注入 GOGC=35、GOMEMLIMIT=96MiB，且不得注入 madvdontneed
+        let mut core = MihomoCore::new(cfg.clone())
+            .with_port_check(false)
+            .with_startup_timeout(Duration::from_secs(3));
+        core.start().expect("启动模拟核心应成功");
+        core.stop().expect("停止模拟核心应成功");
+
+        let dumped = fs::read_to_string(&env_dump).expect("应写出环境变量快照");
+        assert!(dumped.contains("GOGC=35\n"), "实际输出: {dumped}");
+        assert!(dumped.contains("GOMEMLIMIT=96MiB\n"), "实际输出: {dumped}");
+        assert!(
+            !dumped.contains("madvdontneed"),
+            "不得注入 madvdontneed: {dumped}"
+        );
+
+        // 2. 配置为 0 时不应注入 GOGC / GOMEMLIMIT
+        let _ = fs::remove_file(&env_dump);
+        cfg.core.mihomo_gogc = 0;
+        cfg.core.mihomo_memlimit_mib = 0;
+        let mut core_disabled = MihomoCore::new(cfg)
+            .with_port_check(false)
+            .with_startup_timeout(Duration::from_secs(3));
+        core_disabled.start().expect("禁用注入时启动模拟核心应成功");
+        core_disabled.stop().expect("停止模拟核心应成功");
+
+        let dumped_disabled = fs::read_to_string(&env_dump).expect("应写出环境变量快照");
+        assert!(
+            !dumped_disabled.contains("GOGC=35\n"),
+            "禁用时不应注入 GOGC=35: {dumped_disabled}"
+        );
+        assert!(
+            !dumped_disabled.contains("GOMEMLIMIT=96MiB\n"),
+            "禁用时不应注入 GOMEMLIMIT=96MiB: {dumped_disabled}"
+        );
+    }
+
+    #[test]
+    fn cleanup_oversized_cache_db_removes_only_when_exceeding_limit() {
+        let dir = tempdir().expect("创建临时目录应成功");
+        let cache_path = dir.path().join("cache.db");
+
+        // 不存在时返回 false
+        assert!(!cleanup_oversized_cache_db(dir.path(), 128));
+
+        // 等于阈值时保留
+        fs::write(&cache_path, vec![0u8; 128]).unwrap();
+        assert!(!cleanup_oversized_cache_db(dir.path(), 128));
+        assert!(cache_path.exists());
+
+        // 超过阈值时删除
+        fs::write(&cache_path, vec![0u8; 129]).unwrap();
+        assert!(cleanup_oversized_cache_db(dir.path(), 128));
+        assert!(!cache_path.exists());
+    }
+
+    #[test]
+    fn meow_engine_starts_with_double_dash_flag_translated_config_and_fixed_work_dir() {
+        let dir = tempdir().expect("创建临时目录应成功");
+        let args_dump = dir.path().join("meow_args.txt");
+        let script_path = dir.path().join("meow");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-t" ]; then
+  exit 0
+fi
+printf "ARGS=%s\nGOGC=%s\nGOMEMLIMIT=%s\n" "$*" "${{GOGC:-<unset>}}" "${{GOMEMLIMIT:-<unset>}}" > "{dump}"
+sock=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--ext-ctl-unix" ]; then
+    sock="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+[ -n "$sock" ] && touch "$sock"
+trap 'exit 0' TERM INT
+sleep 30
+"#,
+            dump = args_dump.display()
+        );
+        fs::write(&script_path, script).unwrap();
+        let mut perms = fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).unwrap();
+
+        let clash_dir = dir.path().join("clash_box").join("clash");
+        let run_dir = dir.path().join("run");
+        fs::create_dir_all(&clash_dir).unwrap();
+        let orig_yaml = "mixed-port: 7890\ntproxy-port: 1536\nfind-process-mode: always\n";
+        fs::write(clash_dir.join("config.yaml"), orig_yaml).unwrap();
+
+        let mut cfg = SurfdConfig::default();
+        cfg.core.engine = CoreEngine::Meow;
+        cfg.core.meow_bin_path = script_path.to_string_lossy().into_owned();
+        cfg.paths.box_path = dir.path().join("clash_box").to_string_lossy().into_owned();
+        cfg.paths.run_path = run_dir.to_string_lossy().into_owned();
+        cfg.paths.pid_file = run_dir.join("clash.pid").to_string_lossy().into_owned();
+        cfg.ipc.mihomo_controller_unix = run_dir.join("mihomo.sock").to_string_lossy().into_owned();
+
+        let mut core = MihomoCore::new(cfg)
+            .with_port_check(false)
+            .with_startup_timeout(Duration::from_secs(3));
+        assert_eq!(core.work_dir(), clash_dir);
+        let pid = core.start().expect("启动模拟 meow 应成功");
+        assert!(pid > 0);
+        core.stop().expect("停止模拟 meow 应成功");
+
+        let dumped = fs::read_to_string(&args_dump).expect("应记录启动参数");
+        assert!(
+            dumped.contains("--ext-ctl-unix"),
+            "必须使用双短横线: {dumped}"
+        );
+        assert!(
+            dumped.contains("meow.runtime.yaml"),
+            "必须消费派生配置: {dumped}"
+        );
+        assert!(
+            !dumped.contains("GOGC=35\n"),
+            "meow 不应注入 Go GOGC: {dumped}"
+        );
+        assert!(
+            !dumped.contains("GOMEMLIMIT=96MiB\n"),
+            "meow 不应注入 Go GOMEMLIMIT: {dumped}"
+        );
+
+        // 原 config.yaml 零修改，派生 meow.runtime.yaml 含 udp: true
+        assert_eq!(
+            fs::read_to_string(clash_dir.join("config.yaml")).unwrap(),
+            orig_yaml
+        );
+        let runtime_yaml = fs::read_to_string(run_dir.join("meow.runtime.yaml")).unwrap();
+        assert!(runtime_yaml.contains("name: surfing-tproxy"));
+        assert!(runtime_yaml.contains("udp: true"));
+        assert!(runtime_yaml.contains("global-client-fingerprint: chrome"));
+    }
+
+    #[test]
+    fn meow_validator_falls_back_to_stripping_reject_when_unpatched() {
+        let dir = tempdir().expect("创建临时目录应成功");
+        let script_path = dir.path().join("meow");
+        let script = r#"#!/bin/sh
+cfg=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-f" ]; then
+    cfg="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+if grep -q "type: reject" "$cfg" 2>/dev/null; then
+  echo "unsupported proxy type: reject" >&2
+  exit 1
+fi
+exit 0
+"#;
+        fs::write(&script_path, script).unwrap();
+        let mut perms = fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).unwrap();
+
+        let work_dir = dir.path().join("clash");
+        fs::create_dir_all(&work_dir).unwrap();
+        let cfg_file = work_dir.join("config.yaml");
+        fs::write(
+            &cfg_file,
+            "mixed-port: 7890\nproxies:\n  - {name: ⛔️ 禁止·拒绝连接, type: reject}\n",
+        )
+        .unwrap();
+
+        let validator = MihomoValidator::for_engine(CoreEngine::Meow, &script_path, &work_dir);
+        let warnings = validator
+            .validate(&cfg_file)
+            .expect("未打补丁的 meow 应自动触发 reject 兜底并通过预检");
+        assert!(warnings.iter().any(|w| w == MEOW_REJECT_FALLBACK_WARNING));
     }
 }

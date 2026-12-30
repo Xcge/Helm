@@ -21,9 +21,9 @@ pub use dynamic_rules::{
     DynamicUndoOutcome,
 };
 pub use model::{
-    ConfigValidationError, ConfigWarning, CoreConfig, HotspotConfig, IpcConfig, LoggingConfig,
-    NetworkControlConfig, PathsConfig, PortsConfig, ProxyConfig, ProxyMethod, ProxyMode,
-    RoutingConfig, SurfdConfig, WifiListMode, CONFIG_SCHEMA_VERSION,
+    ConfigValidationError, ConfigWarning, CoreConfig, CoreEngine, HotspotConfig, IpcConfig,
+    LoggingConfig, NetworkControlConfig, PathsConfig, PortsConfig, ProxyConfig, ProxyMethod,
+    ProxyMode, RoutingConfig, SurfdConfig, WifiListMode, CONFIG_SCHEMA_VERSION,
 };
 pub use tx::{
     harden_dir_permissions, harden_file_permissions, sha256_hex, ConfigTxManager, ConfigValidator,

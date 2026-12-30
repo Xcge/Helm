@@ -190,6 +190,52 @@ impl MihomoApiClient {
             .map_err(|e| ApiError::InvalidResponse(format!("解析 /version JSON 失败：{e}")))
     }
 
+    /// 查询策略组与节点列表（`GET /proxies`，用于双核切换健康校验）。
+    pub fn get_proxies(&self) -> Result<Value, ApiError> {
+        let resp = self.request("GET", "/proxies", &BTreeMap::new(), None)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(ApiError::HttpStatus {
+                status: resp.status,
+                body: resp.body,
+            });
+        }
+        serde_json::from_str(&resp.body)
+            .map_err(|e| ApiError::InvalidResponse(format!("解析 /proxies JSON 失败：{e}")))
+    }
+
+    /// 执行核心内置 DNS 探测（`GET /dns/query?name=...&type=...`，用于双核切换健康校验）。
+    pub fn dns_query(&self, name: &str, record_type: &str) -> Result<Value, ApiError> {
+        let name_trimmed = name.trim();
+        let type_trimmed = record_type.trim();
+        if name_trimmed.is_empty()
+            || type_trimmed.is_empty()
+            || name_trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\r' || c == '\n')
+            || type_trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\r' || c == '\n')
+        {
+            return Err(ApiError::InvalidRequest(format!(
+                "非法 DNS 查询参数：name=`{name}` type=`{record_type}`"
+            )));
+        }
+        let path = format!(
+            "/dns/query?name={}&type={}",
+            url_encode_path_segment(name_trimmed),
+            url_encode_path_segment(type_trimmed)
+        );
+        let resp = self.request("GET", &path, &BTreeMap::new(), None)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(ApiError::HttpStatus {
+                status: resp.status,
+                body: resp.body,
+            });
+        }
+        serde_json::from_str(&resp.body)
+            .map_err(|e| ApiError::InvalidResponse(format!("解析 /dns/query JSON 失败：{e}")))
+    }
+
     /// 清理所有活跃连接（`DELETE /connections`，替代旧 `net.inotify` 的 `curl` 子进程）。
     pub fn close_all_connections(&self) -> Result<(), ApiError> {
         let resp = self.request("DELETE", "/connections", &BTreeMap::new(), None)?;

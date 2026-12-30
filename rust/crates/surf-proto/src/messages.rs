@@ -30,10 +30,20 @@ pub mod caps {
     pub const GROUP_COMPAT: &str = "group_compat";
     /// 支持 `apps.list_uids` 返回可靠的 `is_system` 系统应用标记。
     pub const UID_SYSTEM_FLAG: &str = "uid_system_flag";
+    /// 支持双核热切换（`core.switch` / `core.engines`）与自动回滚状态机。
+    pub const CORE_SWITCH: &str = "core_switch";
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_core_engine() -> String {
+    "mihomo".to_string()
+}
+
+fn default_core_switch_state() -> String {
+    "idle".to_string()
 }
 
 /// 客户端发往 `surfd` 的版本化请求帧。
@@ -193,6 +203,59 @@ pub struct StatusSnapshot {
     pub wifi_bypassed: bool,
     pub manual_mode: bool,
     pub module_disabled: bool,
+    #[serde(default = "default_core_engine")]
+    pub core_engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_version: Option<String>,
+    #[serde(default)]
+    pub available_engines: Vec<String>,
+    #[serde(default = "default_core_switch_state")]
+    pub core_switch_state: String,
+}
+
+/// `core.switch` 双核热切换请求参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreSwitchParams {
+    pub target_engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rollback: Option<bool>,
+}
+
+/// `core.switch` 双核热切换返回结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreSwitchResult {
+    pub active_engine: String,
+    pub previous_engine: String,
+    pub core_pid: u32,
+    pub elapsed_ms: u64,
+    pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `core.engines` 中的单个内核引擎元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreEngineInfo {
+    pub engine: String,
+    pub bin_path: String,
+    pub available: bool,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// `core.engines` 返回结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreEnginesResult {
+    pub active_engine: String,
+    pub switch_state: String,
+    pub engines: Vec<CoreEngineInfo>,
 }
 
 /// `service.*` 操作枚举。
@@ -666,6 +729,11 @@ pub enum DaemonEventPayload {
         path: String,
         payload: String,
     },
+    CoreRolledBack {
+        from: String,
+        to: String,
+        reason: String,
+    },
 }
 
 #[cfg(test)]
@@ -836,5 +904,79 @@ mod tests {
         let parsed: ServerMessage =
             serde_json::from_str(&serde_json::to_string(&ws_event).unwrap()).unwrap();
         assert_eq!(parsed, ServerMessage::Event(ws_event));
+    }
+
+    #[test]
+    fn status_snapshot_backward_compatible_and_core_switch_roundtrip() {
+        let legacy_status: StatusSnapshot = serde_json::from_value(json!({
+            "daemon_ver": "8.1.0",
+            "daemon_pid": 100,
+            "uptime_secs": 42,
+            "core_state": "running",
+            "firewall_phase": "ready",
+            "gate_state": "armed",
+            "proxy_method": "TPROXY",
+            "proxy_mode": "blacklist",
+            "ipv6_enabled": true,
+            "wifi_bypassed": false,
+            "manual_mode": false,
+            "module_disabled": false
+        }))
+        .expect("旧版 StatusSnapshot JSON 应向后兼容");
+        assert_eq!(legacy_status.core_engine, "mihomo");
+        assert_eq!(legacy_status.core_version, None);
+        assert!(legacy_status.available_engines.is_empty());
+        assert_eq!(legacy_status.core_switch_state, "idle");
+
+        let switch_req = CoreSwitchParams {
+            target_engine: "meow".to_string(),
+            verify_timeout_ms: Some(5000),
+            auto_rollback: Some(true),
+        };
+        let switch_req_back: CoreSwitchParams =
+            serde_json::from_str(&serde_json::to_string(&switch_req).unwrap()).unwrap();
+        assert_eq!(switch_req_back, switch_req);
+
+        let switch_res = CoreSwitchResult {
+            active_engine: "mihomo".to_string(),
+            previous_engine: "mihomo".to_string(),
+            core_pid: 2048,
+            elapsed_ms: 412,
+            rolled_back: true,
+            reason: Some("DNS 探针超时".to_string()),
+        };
+        let switch_res_back: CoreSwitchResult =
+            serde_json::from_str(&serde_json::to_string(&switch_res).unwrap()).unwrap();
+        assert_eq!(switch_res_back, switch_res);
+
+        let engines = CoreEnginesResult {
+            active_engine: "mihomo".to_string(),
+            switch_state: "idle".to_string(),
+            engines: vec![CoreEngineInfo {
+                engine: "meow".to_string(),
+                bin_path: "/data/adb/box_bll/bin/meow".to_string(),
+                available: true,
+                active: false,
+                sha256: Some("abc".to_string()),
+                size_bytes: Some(1234),
+                version: None,
+            }],
+        };
+        let engines_back: CoreEnginesResult =
+            serde_json::from_str(&serde_json::to_string(&engines).unwrap()).unwrap();
+        assert_eq!(engines_back, engines);
+
+        let rb_ev = Event::new(
+            "core.rolled_back",
+            1735473600002,
+            DaemonEventPayload::CoreRolledBack {
+                from: "meow".to_string(),
+                to: "mihomo".to_string(),
+                reason: "观察期连续崩溃".to_string(),
+            },
+        );
+        let rb_back: ServerMessage =
+            serde_json::from_str(&serde_json::to_string(&rb_ev).unwrap()).unwrap();
+        assert_eq!(rb_back, ServerMessage::Event(rb_ev));
     }
 }

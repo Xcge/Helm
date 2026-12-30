@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// 允许被自动清理的残留核心进程名白名单（严格校验 `/proc/<pid>/comm`）。
-pub const ALLOWED_CORE_COMMS: &[&str] = &["clash", "mihomo"];
+pub const ALLOWED_CORE_COMMS: &[&str] = &["clash", "mihomo", "meow"];
 
 /// 单个运行中进程的 `/proc` 诊断快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +329,10 @@ tcp   LISTEN 0      128    127.0.0.1:17890     0.0.0.0:*         users:((\"other
         assert_eq!(found[0].ss_process_name.as_deref(), Some("clash"));
         assert_eq!(
             classify_port_occupier("clash", ALLOWED_CORE_COMMS),
+            PortAction::SafeToTerminate
+        );
+        assert_eq!(
+            classify_port_occupier("meow", ALLOWED_CORE_COMMS),
             PortAction::SafeToTerminate
         );
         assert_eq!(

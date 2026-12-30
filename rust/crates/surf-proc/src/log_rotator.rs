@@ -38,6 +38,7 @@ impl RotatingLog {
             }
         }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        surf_config::harden_file_permissions(&path, 0o640, Some(surf_config::NET_ADMIN_GID));
         let current_size = file.metadata()?.len();
         Ok(Self {
             path,
@@ -88,6 +89,11 @@ impl RotatingLog {
                 .write(true)
                 .truncate(true)
                 .open(&self.path)?;
+            surf_config::harden_file_permissions(
+                &self.path,
+                0o640,
+                Some(surf_config::NET_ADMIN_GID),
+            );
             self.current_size = 0;
             return Ok(());
         }
@@ -115,6 +121,7 @@ impl RotatingLog {
             .write(true)
             .truncate(true)
             .open(&self.path)?;
+        surf_config::harden_file_permissions(&self.path, 0o640, Some(surf_config::NET_ADMIN_GID));
         self.current_size = 0;
         Ok(())
     }
@@ -178,6 +185,8 @@ fn read_tail_utf8_lossy(path: &Path, max_bytes: u64) -> Result<String, std::io::
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use tempfile::tempdir;
 
     use super::*;
@@ -195,6 +204,14 @@ mod tests {
         }
 
         assert!(log_path.exists());
+        assert_eq!(
+            fs::metadata(&log_path)
+                .expect("读取日志权限应成功")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
         assert!(dir.path().join("surfd.log.1").exists());
         assert!(dir.path().join("surfd.log.2").exists());
         assert!(

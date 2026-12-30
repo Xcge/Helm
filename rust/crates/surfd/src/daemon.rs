@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use surf_config::SurfdConfig;
+use surf_config::{CoreEngine, SurfdConfig};
 use surf_net::SysNetOps;
 use surf_proc::{FileLock, ProxyCore};
 use surf_proto::{CoreState, DaemonEventPayload, LogChannel};
@@ -220,15 +220,49 @@ fn auto_start_if_enabled(state: &Arc<Mutex<DaemonState>>) {
         return;
     }
 
-    match st.core.start() {
+    let start_res = match st.core.start() {
+        Ok(pid) => Ok(pid),
+        Err(first_err) if st.config.core.engine != st.config.core.fallback_engine => {
+            let failed_engine = st.config.core.engine;
+            let fallback = st.config.core.fallback_engine;
+            let reason = format!(
+                "开机启动 {} 失败（{first_err}），自动回退至 {}",
+                failed_engine.as_str(),
+                fallback.as_str()
+            );
+            st.record_log(LogChannel::Mihomo, "WARN", reason.clone());
+            st.config.core.engine = fallback;
+            let cfg_clone = st.config.clone();
+            st.core.update_config(cfg_clone);
+            let _ = st.persist_core_engine(fallback);
+            st.core_switch_state = "rolled_back".to_string();
+            st.emit_core_rolled_back(failed_engine, fallback, reason);
+            st.core.start()
+        }
+        Err(err) => Err(err),
+    };
+
+    match start_res {
         Ok(pid) => {
             st.desired_running = true;
             st.supervisor.record_healthy();
+            if let Ok(ver_val) = st
+                .core
+                .api_client()
+                .with_timeout(Duration::from_secs(1))
+                .get_version()
+            {
+                st.core_version = ver_val
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
             st.emit_core_state(CoreState::Running, Some(pid));
+            let engine_name = st.config.core.engine.as_str();
             st.record_log(
                 LogChannel::Mihomo,
                 "INFO",
-                format!("开机自动启动核心 PID={pid}"),
+                format!("开机自动启动核心 engine={engine_name} PID={pid}"),
             );
             let ctx = st.build_runtime_ctx();
             let cfg = st.config.clone();
@@ -482,40 +516,149 @@ fn handle_watch_event(state: &Arc<Mutex<DaemonState>>, paths: &WatchPaths, ev: W
     }
 }
 
+/// 处理 60s 切换观察期内的单次监督巡检结果。
+/// 返回 `true` 表示已触发并完成自动回滚（调用方本轮跳过常规重启逻辑）。
+pub(crate) fn process_observation_tick(st: &mut DaemonState, exited: bool, is_alive: bool) -> bool {
+    let Some(obs) = st.observation_window.as_mut() else {
+        return false;
+    };
+
+    if obs.started_at.elapsed() >= obs.duration {
+        let engine_name = obs.active_engine.as_str();
+        st.observation_window = None;
+        st.record_log(
+            LogChannel::Mihomo,
+            "INFO",
+            format!("新内核 {engine_name} 60s 观察期通过，已稳定运行"),
+        );
+        return false;
+    }
+
+    if exited {
+        obs.crash_count = obs.crash_count.saturating_add(1);
+    }
+    if is_alive {
+        obs.probe_fail_count = 0;
+    } else {
+        obs.probe_fail_count = obs.probe_fail_count.saturating_add(1);
+    }
+
+    if obs.crash_count < 2 && obs.probe_fail_count < 3 {
+        return false;
+    }
+
+    let from = obs.active_engine;
+    let to: CoreEngine = obs.fallback_engine;
+    let reason = if obs.crash_count >= 2 {
+        format!(
+            "观察期内 {} 非预期崩溃 {} 次，自动回滚至 {}",
+            from.as_str(),
+            obs.crash_count,
+            to.as_str()
+        )
+    } else {
+        format!(
+            "观察期内 {} 健康探针连续失败 {} 次，自动回滚至 {}",
+            from.as_str(),
+            obs.probe_fail_count,
+            to.as_str()
+        )
+    };
+
+    st.observation_window = None;
+    let _ = st.core.stop();
+    st.config.core.engine = to;
+    let cfg_clone = st.config.clone();
+    st.core.update_config(cfg_clone);
+    let _ = st.persist_core_engine(to);
+    st.core_switch_state = "rolled_back".to_string();
+    st.core_version = None;
+    st.supervisor.record_healthy();
+    st.record_log(LogChannel::Mihomo, "ERROR", reason.clone());
+
+    match st.core.start() {
+        Ok(pid) => {
+            st.desired_running = true;
+            st.emit_core_state(CoreState::Running, Some(pid));
+        }
+        Err(e) => {
+            st.record_log(
+                LogChannel::Firewall,
+                "ERROR",
+                format!(
+                    "观察期回滚拉起 {} 失败，执行 disarm() 防断网：{e}",
+                    to.as_str()
+                ),
+            );
+            st.desired_running = false;
+            st.emit_core_state(CoreState::Degraded, None);
+            if st.firewall.disarm().is_err() {
+                let cfg = st.config.clone();
+                st.firewall.rollback(&cfg);
+            }
+            st.emit_firewall_phase();
+        }
+    }
+    st.emit_core_rolled_back(from, to, reason);
+    true
+}
+
 fn run_core_supervisor_loop(state: Arc<Mutex<DaemonState>>) {
     loop {
-        thread::sleep(Duration::from_secs(10));
+        let sleep_dur = state
+            .lock()
+            .ok()
+            .filter(|st| st.observation_window.is_some())
+            .map(|_| Duration::from_secs(2))
+            .unwrap_or_else(|| Duration::from_secs(10));
+        thread::sleep(sleep_dur);
         let mut backoff: Option<Duration> = None;
 
         // 阶段 1：短锁检查预期状态、回收僵尸进程并提取探活客户端
-        let probe_client = {
+        let (exited, probe_client) = {
             let Ok(mut st) = state.lock() else { continue };
-            if !st.desired_running
+            if st.switch_in_progress
+                || !st.desired_running
                 || st.wifi_bypassed
                 || st.is_manual_mode()
                 || st.is_module_disabled()
             {
                 continue;
             }
-            let _ = st.core.reap_if_exited();
+            let exited = st.core.reap_if_exited();
             let status = st.core.status();
-            if status.state == CoreState::Running {
+            let client = if status.state == CoreState::Running {
                 Some(st.core.api_client())
             } else {
                 None
-            }
+            };
+            (exited, client)
         };
 
         // 阶段 2：锁外执行 HTTP 探活，避免核心假死时持全局锁阻塞 5s
-        let is_alive = probe_client.is_some_and(|client| client.get_version().is_ok());
+        let probed_version = probe_client.and_then(|client| {
+            client.get_version().ok().map(|v| {
+                v.get("version")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            })
+        });
+        let is_alive = probed_version.is_some();
 
-        // 阶段 3：短锁更新监督状态
+        // 阶段 3：短锁更新监督状态与 60s 观察期自动回滚
         if let Ok(mut st) = state.lock() {
-            if !st.desired_running
+            if st.switch_in_progress
+                || !st.desired_running
                 || st.wifi_bypassed
                 || st.is_manual_mode()
                 || st.is_module_disabled()
             {
+                continue;
+            }
+            if let Some(Some(ver)) = probed_version {
+                st.core_version = Some(ver);
+            }
+            if process_observation_tick(&mut st, exited, is_alive) {
                 continue;
             }
             if is_alive {
@@ -553,7 +696,7 @@ fn run_core_supervisor_loop(state: Arc<Mutex<DaemonState>>) {
         if let Some(delay) = backoff {
             thread::sleep(delay);
             if let Ok(mut st) = state.lock() {
-                if st.desired_running && !st.wifi_bypassed {
+                if !st.switch_in_progress && st.desired_running && !st.wifi_bypassed {
                     if let Ok(pid) = st.core.start() {
                         st.emit_core_state(CoreState::Running, Some(pid));
                     }

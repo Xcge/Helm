@@ -14,23 +14,26 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use surf_config::{
     audit_clash_config, extract_subscription_block, harden_dir_permissions, matches_connection,
-    normalize_clash_config, restore_subscription_block, ConfigTxManager, DynamicAction,
-    DynamicApplyRequest, DynamicAuditEntry, DynamicMatchType, DynamicRuleStore, NoopValidator,
-    ProxyMode, SurfdConfig, SurfdTomlValidator, TxApplyOptions, DEFAULT_MAX_SNAPSHOTS,
-    DYNAMIC_DIRECT_PROVIDER, DYNAMIC_PROXY_PROVIDER, NET_ADMIN_GID,
+    normalize_clash_config, restore_subscription_block, sha256_hex, ConfigTxManager, CoreEngine,
+    DynamicAction, DynamicApplyRequest, DynamicAuditEntry, DynamicMatchType, DynamicRuleStore,
+    NoopValidator, ProxyMode, SurfdConfig, SurfdTomlValidator, TxApplyOptions,
+    DEFAULT_MAX_SNAPSHOTS, DYNAMIC_DIRECT_PROVIDER, DYNAMIC_PROXY_PROVIDER, NET_ADMIN_GID,
 };
 use surf_net::{
     discover_active_users, parse_block_list, read_neighbors, AndroidSysOps, FirewallEngine,
     FirewallRuntimeContext, IptablesRestoreBackend, PackageUidCache, SysNetOps,
 };
 use surf_proc::{
-    MihomoCore, MihomoValidator, MihomoWsStream, ProxyCore, RestartSupervisor, RotatingLog, WsFrame,
+    core_bin_path, is_executable_file, MihomoApiClient, MihomoCore, MihomoValidator,
+    MihomoWsStream, ProxyCore, RestartSupervisor, RotatingLog, WsFrame,
+    MEOW_REJECT_FALLBACK_WARNING,
 };
 use surf_proto::{
     caps, read_frame, write_frame, AppUidEntry, AppsListUidsParams, ConfigAuditResult,
     ConfigAuditWarning, ConfigGetParams, ConfigGetResult, ConfigRollbackParams, ConfigSnapshotInfo,
     ConfigSubGetResult, ConfigSubSetParams, ConfigTarget, ConfigTxApplyParams, ConfigTxApplyResult,
-    ConfigTxStatus, CoreState, DaemonEventPayload, DynamicRuleAction, DynamicRuleApplyParams,
+    ConfigTxStatus, CoreEngineInfo, CoreEnginesResult, CoreState, CoreSwitchParams,
+    CoreSwitchResult, DaemonEventPayload, DynamicRuleAction, DynamicRuleApplyParams,
     DynamicRuleApplyResult, DynamicRuleListResult, DynamicRuleMatchType, DynamicRuleRecord,
     DynamicRuleResetParams, DynamicRuleResetResult, DynamicRuleUndoParams, DynamicRuleUndoResult,
     Event, FirewallCheckResult, FirewallPhase, FirewallRepairResult, HelloParams, HelloResult,
@@ -86,6 +89,17 @@ pub enum DispatchSideEffect {
     },
 }
 
+/// 双核切换后的 60s 观察期监督上下文。
+#[derive(Debug, Clone)]
+pub struct SwitchObservation {
+    pub active_engine: CoreEngine,
+    pub fallback_engine: CoreEngine,
+    pub started_at: Instant,
+    pub duration: Duration,
+    pub crash_count: u32,
+    pub probe_fail_count: u32,
+}
+
 /// `surfd` 核心共享状态（由 UDS 会话线程、事件监听线程与监督线程共享）。
 pub struct DaemonState {
     pub config: SurfdConfig,
@@ -97,6 +111,10 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub firewall: FirewallEngine<IptablesRestoreBackend, AndroidSysOps>,
     pub core: MihomoCore,
+    pub core_version: Option<String>,
+    pub core_switch_state: String,
+    pub switch_in_progress: bool,
+    pub observation_window: Option<SwitchObservation>,
     pub pkg_cache: PackageUidCache,
     pub cert_cache: ApkCertCache,
     pub supervisor: RestartSupervisor,
@@ -141,6 +159,10 @@ impl DaemonState {
             started_at: Instant::now(),
             firewall: FirewallEngine::new(IptablesRestoreBackend, AndroidSysOps),
             core,
+            core_version: None,
+            core_switch_state: "idle".to_string(),
+            switch_in_progress: false,
+            observation_window: None,
             pkg_cache,
             cert_cache: ApkCertCache::new(),
             supervisor: RestartSupervisor::new(3),
@@ -231,6 +253,73 @@ impl DaemonState {
             "core.state",
             DaemonEventPayload::CoreStateChanged { state, pid },
         );
+    }
+
+    /// 发射双核自动回滚事件。
+    pub fn emit_core_rolled_back(
+        &mut self,
+        from: CoreEngine,
+        to: CoreEngine,
+        reason: impl Into<String>,
+    ) {
+        self.push_event(
+            "core.rolled_back",
+            DaemonEventPayload::CoreRolledBack {
+                from: from.as_str().to_string(),
+                to: to.as_str().to_string(),
+                reason: reason.into(),
+            },
+        );
+    }
+
+    /// 扫描磁盘可执行状态返回当前可用引擎清单。
+    pub fn available_engines(&self) -> Vec<String> {
+        [CoreEngine::Mihomo, CoreEngine::Meow]
+            .into_iter()
+            .filter(|&engine| is_executable_file(&core_bin_path(&self.config, engine)))
+            .map(|e| e.as_str().to_string())
+            .collect()
+    }
+
+    /// 将指定 `core.engine` 原子持久化至 `surfd.toml`。
+    pub fn persist_core_engine(&self, engine: CoreEngine) -> Result<(), String> {
+        let mut cfg_to_save = if self.config_path.exists() {
+            fs::read_to_string(&self.config_path)
+                .ok()
+                .and_then(|raw| SurfdConfig::from_toml_str(&raw).ok())
+                .map(|(c, _)| c)
+                .unwrap_or_else(|| self.config.clone())
+        } else {
+            self.config.clone()
+        };
+        cfg_to_save.core.engine = engine;
+        let toml_text = cfg_to_save
+            .to_toml_string()
+            .map_err(|e| format!("序列化 surfd.toml 失败：{e}"))?;
+        let tx = self.tx_manager_for(ConfigTarget::Surfd);
+        tx.apply(
+            &toml_text,
+            &SurfdTomlValidator,
+            TxApplyOptions {
+                dry_run: false,
+                expected_sha256: None,
+                reason: Some(format!("切换代理核心至 {}", engine.as_str())),
+            },
+        )
+        .map(|_| ())
+        .map_err(|e| format!("持久化 surfd.toml 失败：{e}"))
+    }
+
+    /// 准备有效配置路径（`Meow` 模式下自动重新转译 `run/meow.runtime.yaml`）并通知活动核心热重载。
+    pub fn reload_active_core_config(&self) -> Result<(), String> {
+        let effective = self
+            .core
+            .prepare_effective_config()
+            .map_err(|e| format!("生成核心运行时配置失败：{e}"))?;
+        self.core
+            .api_client()
+            .reload_config(&effective.to_string_lossy(), true)
+            .map_err(|e| format!("热重载失败：{e}"))
     }
 
     /// 发射防火墙阶段与门控状态变更事件。
@@ -379,6 +468,10 @@ impl DaemonState {
             wifi_bypassed: self.wifi_bypassed,
             manual_mode: self.is_manual_mode(),
             module_disabled: self.is_module_disabled(),
+            core_engine: self.config.core.engine.as_str().to_string(),
+            core_version: self.core_version.clone(),
+            available_engines: self.available_engines(),
+            core_switch_state: self.core_switch_state.clone(),
         }
     }
 }
@@ -795,6 +888,8 @@ fn dispatch_request_unlocked_aware(
                 DispatchSideEffect::None,
             )
         }
+        "core.engines" => handle_core_engines_unlocked(state, peer, req.id),
+        "core.switch" => handle_core_switch_unlocked(state, peer, req.id, req.params),
         _ => {
             let mut guard = match state.lock() {
                 Ok(g) => g,
@@ -862,6 +957,7 @@ pub fn dispatch_request(
                 caps::DYNAMIC_RULES.to_string(),
                 caps::GROUP_COMPAT.to_string(),
                 caps::UID_SYSTEM_FLAG.to_string(),
+                caps::CORE_SWITCH.to_string(),
             ];
             if state.offline_mode {
                 caps_list.push("offline_fallback".to_string());
@@ -1251,6 +1347,17 @@ pub fn dispatch_request(
         "mihomo.proxy_http" => handle_mihomo_proxy_http(state, id, req.params),
         "mihomo.proxy_ws" => handle_mihomo_proxy_ws(state, id, req.params),
         "mihomo.proxy_ws_stop" => handle_mihomo_proxy_ws_stop(id, req.params),
+        "core.engines" => (
+            ok_json(
+                id,
+                build_core_engines_result(
+                    &state.config,
+                    &state.core_switch_state,
+                    state.core_version.as_deref(),
+                ),
+            ),
+            DispatchSideEffect::None,
+        ),
         other => (
             Response::err(
                 id,
@@ -1316,7 +1423,7 @@ fn handle_logs_tail(
             }
         }
         LogTailChannel::Mihomo => {
-            let log_path = run_dir.join(format!("{}.log", state.config.core.bin_name));
+            let log_path = state.core.stdout_log_path();
             match read_file_tail_lines(&log_path, limit, MAX_LOG_TAIL_BYTES) {
                 Ok(res) => res,
                 Err(e) => {
@@ -1334,7 +1441,7 @@ fn handle_logs_tail(
             }
         }
         LogTailChannel::MihomoError => {
-            let log_path = run_dir.join(format!("error_{}.log", state.config.core.bin_name));
+            let log_path = state.core.stderr_log_path();
             match read_file_tail_lines(&log_path, limit, MAX_LOG_TAIL_BYTES) {
                 Ok(res) => res,
                 Err(e) => {
@@ -1661,11 +1768,14 @@ fn apply_config_tx(
             let validator = MihomoValidator::from_config(&state.config);
             let run_clash_tx = |content: &str, tx_opts: TxApplyOptions| {
                 if core_was_healthy && !tx_opts.dry_run {
-                    let clash_path = state.target_path(ConfigTarget::Clash);
                     let api_client = state.core.api_client();
                     tx.apply_with_health_check(content, &validator, tx_opts, |_path| {
+                        let effective = state
+                            .core
+                            .prepare_effective_config()
+                            .map_err(|e| format!("生成核心运行时配置失败：{e}"))?;
                         api_client
-                            .reload_config(&clash_path.to_string_lossy(), true)
+                            .reload_config(&effective.to_string_lossy(), true)
                             .map_err(|e| format!("热重载失败：{e}"))?;
                         api_client
                             .get_version()
@@ -1737,11 +1847,7 @@ fn apply_config_tx(
             if core_was_healthy
                 && matches!(e, surf_config::TxError::HealthCheckFailedRolledBack { .. })
             {
-                let clash_path = state.target_path(ConfigTarget::Clash);
-                let _ = state
-                    .core
-                    .api_client()
-                    .reload_config(&clash_path.to_string_lossy(), true);
+                let _ = state.reload_active_core_config();
             }
             let code = match e {
                 surf_config::TxError::ValidationFailed(_) => RpcErrorCode::EConfigValidationFailed,
@@ -1784,11 +1890,7 @@ fn handle_config_rollback(
                 }
                 ConfigTarget::Clash => {
                     if state.core.is_healthy() {
-                        let clash_path = state.target_path(ConfigTarget::Clash);
-                        let _ = state
-                            .core
-                            .api_client()
-                            .reload_config(&clash_path.to_string_lossy(), true);
+                        let _ = state.reload_active_core_config();
                     }
                 }
                 ConfigTarget::Hosts => {
@@ -2277,9 +2379,11 @@ fn reload_dynamic_rules_and_close_conns(
     let reloaded = if direct_ok && proxy_ok {
         true
     } else {
-        let clash_path = state.target_path(ConfigTarget::Clash);
-        api.reload_config(&clash_path.to_string_lossy(), true)
-            .is_ok()
+        state
+            .core
+            .prepare_effective_config()
+            .ok()
+            .is_some_and(|p| api.reload_config(&p.to_string_lossy(), true).is_ok())
     };
 
     let mut closed_conns = 0u32;
@@ -2453,6 +2557,536 @@ fn ok_json<T: serde::Serialize>(id: u64, value: T) -> Response {
     match serde_json::to_value(value) {
         Ok(v) => Response::ok(id, v),
         Err(e) => Response::err(id, RpcError::new(RpcErrorCode::EInternal, e.to_string())),
+    }
+}
+
+struct SwitchSlotGuard {
+    state: Arc<Mutex<DaemonState>>,
+    finalized: bool,
+}
+
+impl SwitchSlotGuard {
+    fn new(state: Arc<Mutex<DaemonState>>) -> Self {
+        Self {
+            state,
+            finalized: false,
+        }
+    }
+
+    fn mark_finalized(&mut self) {
+        self.finalized = true;
+    }
+}
+
+impl Drop for SwitchSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.switch_in_progress = false;
+            if !self.finalized && st.core_switch_state == "switching" {
+                st.core_switch_state = "idle".to_string();
+            }
+        }
+    }
+}
+
+fn build_core_engines_result(
+    cfg: &SurfdConfig,
+    switch_state: &str,
+    active_version: Option<&str>,
+) -> CoreEnginesResult {
+    let mut engines = Vec::with_capacity(2);
+    for engine in [CoreEngine::Mihomo, CoreEngine::Meow] {
+        let bin_path = core_bin_path(cfg, engine);
+        let available = is_executable_file(&bin_path);
+        let active = cfg.core.engine == engine;
+        let (size_bytes, sha256) = if bin_path.is_file() {
+            match fs::read(&bin_path) {
+                Ok(bytes) => (Some(bytes.len() as u64), Some(sha256_hex(&bytes))),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        engines.push(CoreEngineInfo {
+            engine: engine.as_str().to_string(),
+            bin_path: bin_path.to_string_lossy().into_owned(),
+            available,
+            active,
+            sha256,
+            size_bytes,
+            version: if active {
+                active_version.map(str::to_string)
+            } else {
+                None
+            },
+        });
+    }
+    CoreEnginesResult {
+        active_engine: cfg.core.engine.as_str().to_string(),
+        switch_state: switch_state.to_string(),
+        engines,
+    }
+}
+
+fn handle_core_engines_unlocked(
+    state: &Arc<Mutex<DaemonState>>,
+    peer: &PeerIdentity,
+    id: u64,
+) -> (Response, DispatchSideEffect) {
+    let (cfg, switch_state, core_version) = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let st = &mut *guard;
+        if let Err(reason) = authorize_peer(peer, &st.config.ipc, &st.pkg_cache, &mut st.cert_cache)
+        {
+            return (
+                Response::err(id, RpcError::new(RpcErrorCode::EUnauthorized, reason)),
+                DispatchSideEffect::None,
+            );
+        }
+        (
+            st.config.clone(),
+            st.core_switch_state.clone(),
+            st.core_version.clone(),
+        )
+    };
+
+    // 锁外计算二进制体积与 SHA-256，避免阻塞 status.get
+    let result = build_core_engines_result(&cfg, &switch_state, core_version.as_deref());
+    (ok_json(id, result), DispatchSideEffect::None)
+}
+
+fn probe_core_health(api: &MihomoApiClient, deadline: Instant) -> Result<String, String> {
+    let mut last_err = "等待核心控制面就绪超时".to_string();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(last_err);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let req_timeout = remaining
+            .min(Duration::from_millis(1500))
+            .max(Duration::from_millis(100));
+        let client = api.clone().with_timeout(req_timeout);
+
+        match client.get_version() {
+            Ok(ver_json) => {
+                let version = ver_json
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(ver) = version {
+                    match client.get_proxies() {
+                        Ok(proxies_json) => {
+                            let non_empty = proxies_json
+                                .get("proxies")
+                                .and_then(Value::as_object)
+                                .is_some_and(|m| !m.is_empty());
+                            if non_empty {
+                                match client.dns_query("www.gstatic.com", "A") {
+                                    Ok(_) => return Ok(ver),
+                                    Err(e) => {
+                                        last_err = format!("内置 DNS 探针失败：{e}");
+                                    }
+                                }
+                            } else {
+                                last_err = "GET /proxies 返回空策略组列表".to_string();
+                            }
+                        }
+                        Err(e) => {
+                            last_err = format!("GET /proxies 探针失败：{e}");
+                        }
+                    }
+                } else {
+                    last_err = "GET /version 缺少有效 version 字段".to_string();
+                }
+            }
+            Err(e) => {
+                last_err = format!("GET /version 探针失败：{e}");
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(last_err);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn handle_core_switch_unlocked(
+    state: &Arc<Mutex<DaemonState>>,
+    peer: &PeerIdentity,
+    id: u64,
+    params: Option<Value>,
+) -> (Response, DispatchSideEffect) {
+    let t0 = Instant::now();
+    let p: CoreSwitchParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(err) => return (Response::err(id, err), DispatchSideEffect::None),
+    };
+    let Some(target_engine) = CoreEngine::parse_str(&p.target_engine) else {
+        return (
+            Response::err(
+                id,
+                RpcError::new(
+                    RpcErrorCode::EInvalidParam,
+                    format!(
+                        "不支持的目标核心引擎 `{}`（仅支持 `mihomo` / `meow`）",
+                        p.target_engine
+                    ),
+                ),
+            ),
+            DispatchSideEffect::None,
+        );
+    };
+    let verify_timeout =
+        Duration::from_millis(p.verify_timeout_ms.unwrap_or(5000).clamp(500, 30_000));
+    let auto_rollback = p.auto_rollback.unwrap_or(true);
+
+    // 阶段 0：鉴权与占用切换槽
+    let (prev_engine, cfg_snapshot, clash_yaml, old_api) = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let st = &mut *guard;
+        if let Err(reason) = authorize_peer(peer, &st.config.ipc, &st.pkg_cache, &mut st.cert_cache)
+        {
+            return (
+                Response::err(id, RpcError::new(RpcErrorCode::EUnauthorized, reason)),
+                DispatchSideEffect::None,
+            );
+        }
+        if st.switch_in_progress {
+            return (
+                Response::err(
+                    id,
+                    RpcError::new(RpcErrorCode::ELockBusy, "双核切换正在进行中，请稍后重试"),
+                ),
+                DispatchSideEffect::None,
+            );
+        }
+
+        let prev = st.config.core.engine;
+        let status = st.core.status();
+        if target_engine == prev && status.state == CoreState::Running {
+            if let Some(pid) = status.pid {
+                return (
+                    ok_json(
+                        id,
+                        CoreSwitchResult {
+                            active_engine: prev.as_str().to_string(),
+                            previous_engine: prev.as_str().to_string(),
+                            core_pid: pid,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            rolled_back: false,
+                            reason: None,
+                        },
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        }
+
+        st.switch_in_progress = true;
+        st.core_switch_state = "switching".to_string();
+        (
+            prev,
+            st.config.clone(),
+            st.target_path(ConfigTarget::Clash),
+            st.core.api_client(),
+        )
+    };
+
+    let mut switch_guard = SwitchSlotGuard::new(Arc::clone(state));
+
+    // 阶段 1：[PREFLIGHT_CHECK]（锁外离线预检，失败零断流）
+    let target_bin = core_bin_path(&cfg_snapshot, target_engine);
+    if !is_executable_file(&target_bin) {
+        let msg = format!(
+            "目标核心 `{}` 二进制不存在或不可执行：{}",
+            target_engine.as_str(),
+            target_bin.display()
+        );
+        if let Ok(mut st) = state.lock() {
+            st.record_log(LogChannel::Mihomo, "WARN", msg.clone());
+        }
+        return (
+            Response::err(
+                id,
+                RpcError::new(RpcErrorCode::EConfigValidationFailed, msg),
+            ),
+            DispatchSideEffect::None,
+        );
+    }
+
+    let validator = MihomoValidator::from_config_for_engine(&cfg_snapshot, target_engine);
+    let preflight_warnings =
+        match validator.validate_with_timeout(&clash_yaml, Some(Duration::from_secs(5))) {
+            Ok(w) => w,
+            Err(reason) => {
+                let msg = format!(
+                    "目标核心 `{}` 离线预检失败（已保持原核心不断流）：{reason}",
+                    target_engine.as_str()
+                );
+                if let Ok(mut st) = state.lock() {
+                    st.record_log(LogChannel::Mihomo, "WARN", msg.clone());
+                }
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(RpcErrorCode::EConfigValidationFailed, msg),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+    let strip_reject = preflight_warnings
+        .iter()
+        .any(|w| w == MEOW_REJECT_FALLBACK_WARNING);
+
+    // 阶段 2：[DRAIN_AND_STOP_OLD]（先锁外优雅断开活跃连接，再停旧核；防火墙规则保持 Armed 不动）
+    let _ = old_api
+        .with_timeout(Duration::from_secs(1))
+        .close_all_connections();
+    {
+        let Ok(mut st) = state.lock() else {
+            return (
+                Response::err(
+                    id,
+                    RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                ),
+                DispatchSideEffect::None,
+            );
+        };
+        let _ = st.core.stop();
+        st.observation_window = None;
+    }
+
+    // 阶段 3：[SPAWN_NEW_AND_PROBE]
+    let spawn_res: Result<(u32, MihomoApiClient), String> = {
+        let Ok(mut st) = state.lock() else {
+            return (
+                Response::err(
+                    id,
+                    RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                ),
+                DispatchSideEffect::None,
+            );
+        };
+        let mut next_cfg = st.config.clone();
+        next_cfg.core.engine = target_engine;
+        st.core.update_config(next_cfg);
+        st.core.set_meow_strip_reject(strip_reject);
+        match st.core.start() {
+            Ok(pid) => Ok((pid, st.core.api_client())),
+            Err(e) => Err(format!("拉起 {} 失败：{e}", target_engine.as_str())),
+        }
+    };
+
+    let probe_outcome: Result<(u32, String), String> = match spawn_res {
+        Ok((pid, new_api)) => {
+            let deadline = Instant::now() + verify_timeout;
+            match probe_core_health(&new_api, deadline) {
+                Ok(ver) => Ok((pid, ver)),
+                Err(reason) => Err(reason),
+            }
+        }
+        Err(reason) => Err(reason),
+    };
+
+    match probe_outcome {
+        Ok((new_pid, version)) => {
+            // 全部探针通过 -> [COMMITTED_OBSERVING (60s)]
+            let persist_err = {
+                let Ok(mut st) = state.lock() else {
+                    return (
+                        Response::err(
+                            id,
+                            RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                        ),
+                        DispatchSideEffect::None,
+                    );
+                };
+                let persist = st.persist_core_engine(target_engine);
+                st.config.core.engine = target_engine;
+                st.core_version = Some(version.clone());
+                st.desired_running = true;
+                st.core_switch_state = "idle".to_string();
+                st.supervisor.record_healthy();
+                if target_engine != st.config.core.fallback_engine && auto_rollback {
+                    st.observation_window = Some(SwitchObservation {
+                        active_engine: target_engine,
+                        fallback_engine: prev_engine,
+                        started_at: Instant::now(),
+                        duration: Duration::from_secs(60),
+                        crash_count: 0,
+                        probe_fail_count: 0,
+                    });
+                } else {
+                    st.observation_window = None;
+                }
+                st.emit_core_state(CoreState::Running, Some(new_pid));
+                st.record_log(
+                    LogChannel::Mihomo,
+                    "INFO",
+                    format!(
+                        "双核热切换成功：{} -> {}（PID={new_pid}, version={version}, elapsed={}ms）",
+                        prev_engine.as_str(),
+                        target_engine.as_str(),
+                        t0.elapsed().as_millis()
+                    ),
+                );
+                persist.err()
+            };
+            if let Some(warn) = persist_err {
+                if let Ok(mut st) = state.lock() {
+                    st.record_log(
+                        LogChannel::Surfd,
+                        "WARN",
+                        format!("核心已切换，但持久化 surfd.toml 失败：{warn}"),
+                    );
+                }
+            }
+            switch_guard.mark_finalized();
+            (
+                ok_json(
+                    id,
+                    CoreSwitchResult {
+                        active_engine: target_engine.as_str().to_string(),
+                        previous_engine: prev_engine.as_str().to_string(),
+                        core_pid: new_pid,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        rolled_back: false,
+                        reason: None,
+                    },
+                ),
+                DispatchSideEffect::None,
+            )
+        }
+        Err(fail_reason) => {
+            if !auto_rollback {
+                if let Ok(mut st) = state.lock() {
+                    let _ = st.core.stop();
+                    let mut restored = st.config.clone();
+                    restored.core.engine = prev_engine;
+                    st.core.update_config(restored);
+                    st.core_switch_state = "idle".to_string();
+                }
+                switch_guard.mark_finalized();
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(
+                            RpcErrorCode::ECoreUnavailable,
+                            format!(
+                                "切换至 {} 失败（未开启自动回滚）：{fail_reason}",
+                                target_engine.as_str()
+                            ),
+                        ),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+
+            // [AUTO_ROLLBACK]：立即终止失败新核并原地恢复旧核
+            let rollback_res: Result<u32, String> = {
+                let Ok(mut st) = state.lock() else {
+                    return (
+                        Response::err(
+                            id,
+                            RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                        ),
+                        DispatchSideEffect::None,
+                    );
+                };
+                let _ = st.core.stop();
+                st.config.core.engine = prev_engine;
+                let restored_cfg = st.config.clone();
+                st.core.update_config(restored_cfg);
+                st.observation_window = None;
+                st.core_version = None;
+                st.core_switch_state = "rolled_back".to_string();
+                st.record_log(
+                    LogChannel::Mihomo,
+                    "ERROR",
+                    format!(
+                        "切换至 {} 失败（{fail_reason}），正在自动回滚至 {}",
+                        target_engine.as_str(),
+                        prev_engine.as_str()
+                    ),
+                );
+                match st.core.start() {
+                    Ok(rb_pid) => {
+                        st.desired_running = true;
+                        st.supervisor.record_healthy();
+                        st.emit_core_state(CoreState::Running, Some(rb_pid));
+                        st.emit_core_rolled_back(target_engine, prev_engine, fail_reason.clone());
+                        Ok(rb_pid)
+                    }
+                    Err(rb_err) => {
+                        st.desired_running = false;
+                        st.emit_core_state(CoreState::Degraded, None);
+                        if st.firewall.disarm().is_err() {
+                            let cfg = st.config.clone();
+                            st.firewall.rollback(&cfg);
+                        }
+                        st.emit_firewall_phase();
+                        st.emit_core_rolled_back(
+                            target_engine,
+                            prev_engine,
+                            format!("{fail_reason}；回滚拉起失败：{rb_err}"),
+                        );
+                        Err(format!(
+                            "切换失败（{fail_reason}），且回滚拉起 {} 失败（已 disarm 放行直连）：{rb_err}",
+                            prev_engine.as_str()
+                        ))
+                    }
+                }
+            };
+
+            switch_guard.mark_finalized();
+            match rollback_res {
+                Ok(rollback_pid) => (
+                    ok_json(
+                        id,
+                        CoreSwitchResult {
+                            active_engine: prev_engine.as_str().to_string(),
+                            previous_engine: prev_engine.as_str().to_string(),
+                            core_pid: rollback_pid,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            rolled_back: true,
+                            reason: Some(fail_reason),
+                        },
+                    ),
+                    DispatchSideEffect::None,
+                ),
+                Err(fatal) => (
+                    Response::err(id, RpcError::new(RpcErrorCode::ECoreUnavailable, fatal)),
+                    DispatchSideEffect::None,
+                ),
+            }
+        }
     }
 }
 
@@ -3136,6 +3770,349 @@ rules:
             elapsed < Duration::from_millis(320),
             "2 路并发测速应在单路耗时内完成，实际耗时 {:?}",
             elapsed
+        );
+    }
+
+    fn write_mock_uds_core_script(
+        path: &Path,
+        ctl_flag: &str,
+        version: &str,
+        check_ok: bool,
+        dns_status: u16,
+        reload_log: &Path,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let check_exit = if check_ok { 0 } else { 1 };
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, signal, socket, sys
+
+args = sys.argv[1:]
+if "-t" in args:
+    if {check_exit} != 0:
+        sys.stderr.write("mock preflight validation failed\n")
+        sys.exit(1)
+    sys.exit(0)
+
+sock_path = ""
+i = 0
+while i < len(args):
+    if args[i] == "{ctl_flag}" and i + 1 < len(args):
+        sock_path = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+if not sock_path:
+    sys.stderr.write("missing control unix socket flag\n")
+    sys.exit(2)
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+running = True
+
+def _stop(_sig, _frame):
+    global running
+    running = False
+    try:
+        srv.close()
+    except Exception:
+        pass
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+
+while running:
+    try:
+        conn, _ = srv.accept()
+    except OSError:
+        break
+    try:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            conn.close()
+            continue
+        hdr, _, rest = data.partition(b"\r\n\r\n")
+        hdr_text = hdr.decode("utf-8", "replace")
+        clen = 0
+        for line in hdr_text.splitlines()[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                if k.strip().lower() == "content-length":
+                    clen = int(v.strip())
+        while len(rest) < clen:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        first = hdr_text.splitlines()[0]
+        parts = first.split()
+        method = parts[0] if len(parts) > 0 else "GET"
+        req_path = parts[1] if len(parts) > 1 else "/"
+
+        status = "200 OK"
+        body = "{{}}"
+        if method == "GET" and req_path == "/version":
+            body = json.dumps({{"meta": True, "version": "{version}"}})
+        elif method == "GET" and req_path == "/proxies":
+            body = json.dumps({{"proxies": {{"GLOBAL": {{"name": "GLOBAL", "type": "Selector"}}}}}})
+        elif method == "GET" and req_path.startswith("/dns/query"):
+            if {dns_status} != 200:
+                status = "{dns_status} Internal Server Error"
+                body = json.dumps({{"message": "dns probe failed"}})
+            else:
+                body = json.dumps({{"Status": 0, "Answer": [{{"data": "142.250.0.1"}}]}})
+        elif method == "DELETE" and req_path == "/connections":
+            status = "204 No Content"
+            body = ""
+        elif method == "PUT" and req_path.startswith("/configs"):
+            with open("{reload_log}", "a", encoding="utf-8") as f:
+                f.write(rest.decode("utf-8", "replace") + "\n")
+            status = "204 No Content"
+            body = ""
+        body_bytes = body.encode("utf-8")
+        resp = f"HTTP/1.1 {{status}}\r\nContent-Length: {{len(body_bytes)}}\r\nConnection: close\r\n\r\n".encode("utf-8") + body_bytes
+        conn.sendall(resp)
+    finally:
+        conn.close()
+"#,
+            check_exit = check_exit,
+            ctl_flag = ctl_flag,
+            version = version,
+            dns_status = dns_status,
+            reload_log = reload_log.display()
+        );
+        fs::write(path, script).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn core_switch_preflight_failure_zero_downtime_success_and_auto_rollback_e2e() {
+        let dir = tempdir().expect("创建临时目录应成功");
+        let box_dir = dir.path().join("box_bll");
+        let clash_dir = box_dir.join("clash");
+        let run_dir = box_dir.join("run");
+        let bin_dir = box_dir.join("bin");
+        fs::create_dir_all(&clash_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let clash_yaml = clash_dir.join("config.yaml");
+        fs::write(
+            &clash_yaml,
+            "mixed-port: 7890\ntproxy-port: 1536\nfind-process-mode: always\n",
+        )
+        .unwrap();
+
+        let reload_log = dir.path().join("reloads.log");
+        let mihomo_bin = bin_dir.join("clash");
+        let meow_bin = bin_dir.join("meow");
+        write_mock_uds_core_script(
+            &mihomo_bin,
+            "-ext-ctl-unix",
+            "v1.19.34",
+            true,
+            200,
+            &reload_log,
+        );
+        // 1) 先放置预检失败的 meow 脚本
+        write_mock_uds_core_script(
+            &meow_bin,
+            "--ext-ctl-unix",
+            "v0.34.1",
+            false,
+            200,
+            &reload_log,
+        );
+
+        let surfd_toml_path = box_dir.join("surfd.toml");
+        let mut cfg = SurfdConfig::default();
+        cfg.paths.box_path = box_dir.to_string_lossy().into_owned();
+        cfg.paths.bin_path = mihomo_bin.to_string_lossy().into_owned();
+        cfg.paths.run_path = run_dir.to_string_lossy().into_owned();
+        cfg.paths.pid_file = run_dir.join("clash.pid").to_string_lossy().into_owned();
+        cfg.core.meow_bin_path = meow_bin.to_string_lossy().into_owned();
+        cfg.ipc.mihomo_controller_unix = run_dir.join("mihomo.sock").to_string_lossy().into_owned();
+        fs::write(&surfd_toml_path, cfg.to_toml_string().unwrap()).unwrap();
+
+        let mut daemon_state = DaemonState::new(cfg, surfd_toml_path.clone());
+        daemon_state.core = daemon_state
+            .core
+            .with_port_check(false)
+            .with_startup_timeout(Duration::from_secs(3));
+        let orig_pid = daemon_state.core.start().expect("启动模拟 mihomo 应成功");
+        daemon_state.desired_running = true;
+
+        let state = Arc::new(Mutex::new(daemon_state));
+        let peer = PeerIdentity::local_root();
+
+        // 场景 1：预检失败零断流
+        let (resp1, _) = dispatch_request_unlocked_aware(
+            &state,
+            &peer,
+            Request::new(1, "core.switch", Some(json!({ "target_engine": "meow" }))),
+        );
+        assert_eq!(
+            resp1.error.as_ref().map(|e| e.code),
+            Some(RpcErrorCode::EConfigValidationFailed)
+        );
+        {
+            let st = state.lock().unwrap();
+            let pid_text = fs::read_to_string(&st.config.paths.pid_file).unwrap();
+            assert_eq!(pid_text.trim().parse::<u32>().unwrap(), orig_pid);
+            assert!(
+                st.core.is_healthy(),
+                "预检失败后原 mihomo 必须保持健康不断流"
+            );
+            assert_eq!(st.config.core.engine, CoreEngine::Mihomo);
+            assert_eq!(st.core_switch_state, "idle");
+        }
+
+        // 场景 2：探针失败触发 5s 内自动回滚
+        write_mock_uds_core_script(
+            &meow_bin,
+            "--ext-ctl-unix",
+            "v0.34.1",
+            true,
+            500,
+            &reload_log,
+        );
+        let (resp2, _) = dispatch_request_unlocked_aware(
+            &state,
+            &peer,
+            Request::new(
+                2,
+                "core.switch",
+                Some(json!({
+                    "target_engine": "meow",
+                    "verify_timeout_ms": 600,
+                    "auto_rollback": true
+                })),
+            ),
+        );
+        assert!(
+            resp2.error.is_none(),
+            "自动回滚应返回结构化结果：{:?}",
+            resp2.error
+        );
+        let rb_res: CoreSwitchResult = serde_json::from_value(resp2.result.unwrap()).unwrap();
+        assert!(rb_res.rolled_back);
+        assert_eq!(rb_res.active_engine, "mihomo");
+        assert!(rb_res.reason.as_deref().unwrap_or("").contains("DNS"));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.config.core.engine, CoreEngine::Mihomo);
+            assert_eq!(st.core_switch_state, "rolled_back");
+            assert!(st
+                .recent_events
+                .iter()
+                .any(|e| e.event == "core.rolled_back"));
+        }
+
+        // 场景 3：正常热切换 mihomo -> meow + core.engines + config.tx_apply 重载 meow.runtime.yaml
+        write_mock_uds_core_script(
+            &meow_bin,
+            "--ext-ctl-unix",
+            "v0.34.1",
+            true,
+            200,
+            &reload_log,
+        );
+        let (resp3, _) = dispatch_request_unlocked_aware(
+            &state,
+            &peer,
+            Request::new(
+                3,
+                "core.switch",
+                Some(json!({ "target_engine": "meow", "verify_timeout_ms": 3000 })),
+            ),
+        );
+        assert!(resp3.error.is_none(), "热切换应成功：{:?}", resp3.error);
+        let ok_res: CoreSwitchResult = serde_json::from_value(resp3.result.unwrap()).unwrap();
+        assert!(!ok_res.rolled_back);
+        assert_eq!(ok_res.active_engine, "meow");
+        assert_eq!(ok_res.previous_engine, "mihomo");
+        assert!(ok_res.core_pid > 0);
+
+        let persisted = fs::read_to_string(&surfd_toml_path).unwrap();
+        assert!(
+            persisted.contains("engine = \"meow\""),
+            "实际 toml: {persisted}"
+        );
+
+        let (st_resp, _) =
+            dispatch_request_unlocked_aware(&state, &peer, Request::new(4, "status.get", None));
+        let snap: StatusSnapshot = serde_json::from_value(st_resp.result.unwrap()).unwrap();
+        assert_eq!(snap.core_engine, "meow");
+        assert_eq!(snap.core_version.as_deref(), Some("v0.34.1"));
+        assert_eq!(snap.available_engines, vec!["mihomo", "meow"]);
+
+        let (eng_resp, _) =
+            dispatch_request_unlocked_aware(&state, &peer, Request::new(5, "core.engines", None));
+        let eng_res: CoreEnginesResult = serde_json::from_value(eng_resp.result.unwrap()).unwrap();
+        assert_eq!(eng_res.active_engine, "meow");
+        assert_eq!(eng_res.engines.len(), 2);
+        assert!(eng_res
+            .engines
+            .iter()
+            .all(|e| e.available && e.sha256.is_some()));
+
+        // 验证 meow 模式下 config.tx_apply 热重载指向 meow.runtime.yaml
+        let (tx_resp, _) = dispatch_request_unlocked_aware(
+            &state,
+            &peer,
+            Request::new(
+                6,
+                "config.tx_apply",
+                Some(json!({
+                    "target": "clash",
+                    "content": "mixed-port: 7890\ntproxy-port: 1536\nfind-process-mode: always\n",
+                    "normalize_groups": false
+                })),
+            ),
+        );
+        assert!(
+            tx_resp.error.is_none(),
+            "config.tx_apply 应成功：{:?}",
+            tx_resp.error
+        );
+        let reload_content = fs::read_to_string(&reload_log).unwrap();
+        assert!(
+            reload_content.contains("meow.runtime.yaml"),
+            "Meow 模式热重载必须指向 meow.runtime.yaml，实际：{reload_content}"
+        );
+
+        // 场景 4：60s 观察期崩溃 2 次自动回滚至 mihomo
+        {
+            let mut st = state.lock().unwrap();
+            assert!(st.observation_window.is_some());
+            assert!(!crate::daemon::process_observation_tick(
+                &mut st, true, false
+            ));
+            assert!(crate::daemon::process_observation_tick(
+                &mut st, true, false
+            ));
+            assert_eq!(st.config.core.engine, CoreEngine::Mihomo);
+            assert_eq!(st.core_switch_state, "rolled_back");
+            assert!(st.observation_window.is_none());
+            let _ = st.core.stop();
+        }
+        let persisted_after_rb = fs::read_to_string(&surfd_toml_path).unwrap();
+        assert!(
+            persisted_after_rb.contains("engine = \"mihomo\""),
+            "观察期回滚必须将 engine 写回 mihomo：{persisted_after_rb}"
         );
     }
 }
