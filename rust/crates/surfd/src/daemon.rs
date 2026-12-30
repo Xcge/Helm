@@ -1,0 +1,581 @@
+//! `surfd daemon` 常驻守护主循环：开机等待、UDS IPC 服务、单进程事件监听与防断网监督器。
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use surf_config::SurfdConfig;
+use surf_net::SysNetOps;
+use surf_proc::{FileLock, ProxyCore};
+use surf_proto::{CoreState, DaemonEventPayload, LogChannel};
+use surf_watch::{
+    evaluate_network_policy, probe_wifi_status, BypassDecision, EventDebouncer, EventWatcher,
+    WatchEvent, WatchPaths,
+};
+
+use crate::auth::extract_peer_identity;
+use crate::rpc::{authorize_peer_connection, serve_stream, DaemonState};
+
+/// UDS 服务端最大并发连接上限，防止恶意 App 线程与 FD 耗尽攻击。
+const MAX_CONCURRENT_UDS_CONNS: usize = 32;
+/// UDS 连接默认写超时（秒）。
+const UDS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// UDS 连接默认空闲读超时（秒）；订阅事件流/WS 后自动保持长连接。
+const UDS_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 启动 `surfd` 常驻守护进程。
+pub fn run_daemon(config_path: PathBuf, boot_mode: bool) -> Result<(), String> {
+    let config = if config_path.exists() {
+        let raw = fs::read_to_string(&config_path)
+            .map_err(|e| format!("读取 `{}` 失败：{e}", config_path.display()))?;
+        SurfdConfig::from_toml_str(&raw)
+            .map_err(|e| format!("解析 `{}` 失败：{e}", config_path.display()))?
+            .0
+    } else {
+        SurfdConfig::default()
+    };
+
+    let sock_path = PathBuf::from(&config.ipc.socket_path);
+    let state_dir = sock_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/dev/.surfing"))
+        .to_path_buf();
+    fs::create_dir_all(&state_dir)
+        .map_err(|e| format!("创建状态目录 `{}` 失败：{e}", state_dir.display()))?;
+    // 克服 service.d 严格 umask（如 0077），允许白名单 APK 按路径遍历访问 surfd.sock，但不开放目录列举
+    let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o711));
+
+    // 1. 内核 flock 防止重复拉起多个 surfd 实例
+    let _daemon_lock = FileLock::try_acquire(state_dir.join("surfd.lock"))
+        .map_err(|e| format!("surfd 已在运行或锁获取失败：{e}"))?;
+
+    // 2. 若由开机脚本以 --boot 拉起，先等待系统启动及 FBE 解密完成
+    if boot_mode {
+        wait_for_boot_and_fbe();
+    }
+
+    let state = Arc::new(Mutex::new(DaemonState::new(config.clone(), config_path)));
+    {
+        if let Ok(mut st) = state.lock() {
+            st.record_log(
+                LogChannel::Surfd,
+                "INFO",
+                format!("surfd 启动完成（boot_mode={boot_mode}）"),
+            );
+        }
+    }
+
+    // 3. 挂载自定义 hosts（若存在）
+    sync_hosts_mount(
+        Path::new(&config.paths.box_path)
+            .join("clash/etc/hosts")
+            .as_path(),
+    );
+
+    // 4. 提前绑定文件系统路径 Unix Domain Socket（禁用 Abstract Socket），缩短开机空窗期
+    if sock_path.exists() {
+        let _ = fs::remove_file(&sock_path);
+    }
+    let listener = UnixListener::bind(&sock_path)
+        .map_err(|e| format!("绑定 UDS `{}` 失败：{e}", sock_path.display()))?;
+    // 允许白名单 APK 进程 connect（最终由内核 SO_PEERCRED + 证书 SHA-256 严格鉴权）
+    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o666));
+    // 打上 sepolicy.rule 声明的专属 mlstrustedobject 标签，突破 Android 17 MLS 沙盒隔离
+    let _ = Command::new("/system/bin/chcon")
+        .arg("u:object_r:surfd_socket:s0")
+        .arg(&sock_path)
+        .status();
+
+    // 5. 异步拉起核心与防火墙，避免阻塞 UDS accept 导致开机首连掉入离线兜底模式
+    let boot_state = Arc::clone(&state);
+    thread::spawn(move || auto_start_if_enabled(&boot_state));
+
+    // 6. 拉起统一事件监听线程（替代 4 路 inotifyd）
+    let watch_state = Arc::clone(&state);
+    let watch_paths = WatchPaths {
+        module_dir: PathBuf::from("/data/adb/modules/Surfing"),
+        hosts_dir: PathBuf::from(&config.paths.box_path).join("clash/etc"),
+        packages_dir: PathBuf::from("/data/system"),
+        misc_net_dir: PathBuf::from("/data/misc/net"),
+    };
+    thread::spawn(move || run_event_watch_loop(watch_state, watch_paths));
+
+    // 7. 拉起核心健康监督线程（崩溃最多退避重启 3 次，失败自动 disarm 防止断网锁死）
+    let sup_state = Arc::clone(&state);
+    thread::spawn(move || run_core_supervisor_loop(sup_state));
+
+    // 8. 主循环接受 UDS 连接，先限流 + 入口前置鉴权，通过后再建立会话线程
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let shutdown_flag = state
+        .lock()
+        .map(|st| st.shutdown_flag())
+        .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
+
+    for incoming in listener.incoming() {
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
+        match incoming {
+            Ok(stream) => {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let peer = match extract_peer_identity(&stream) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                // 并发连接数硬上限检查（防线程/FD 耗尽 DoS）
+                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_UDS_CONNS {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let conn_guard = ActiveConnGuard(Arc::clone(&active_conns));
+                let conn_state = Arc::clone(&state);
+                thread::spawn(move || {
+                    let _guard = conn_guard;
+                    // 入口前置鉴权：在读取对端任何字节或创建 writer 线程前拒绝未授权第三方 App
+                    if authorize_peer_connection(&conn_state, &peer).is_err() {
+                        return;
+                    }
+                    let _ = stream.set_write_timeout(Some(UDS_WRITE_TIMEOUT));
+                    let _ = stream.set_read_timeout(Some(UDS_IDLE_READ_TIMEOUT));
+                    if let Ok(reader) = stream.try_clone() {
+                        serve_stream(reader, stream, peer, conn_state);
+                    }
+                });
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    // 优雅退出清理：停止核心、卸载防火墙规则并恢复 tether_offload=1，移除 UDS 文件
+    if let Ok(mut st) = state.lock() {
+        st.desired_running = false;
+        let cfg = st.config.clone();
+        if st.firewall.disable(&cfg).is_err() {
+            st.firewall.rollback(&cfg);
+        }
+        let _ = st.core.stop();
+        st.record_log(LogChannel::Surfd, "INFO", "surfd 已完成优雅停服与规则清理");
+    }
+    let _ = fs::remove_file(&sock_path);
+
+    Ok(())
+}
+
+fn wait_for_boot_and_fbe() {
+    for _ in 0..120 {
+        let completed = Command::new("/system/bin/getprop")
+            .arg("sys.boot_completed")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+            .unwrap_or(false);
+        if completed && Path::new("/data/system/packages.list").exists() {
+            // 优先使用 Android 17 只读属性判定 CE 存储已解密，免去每次开机写删 /sdcard 探针
+            let ce_ready = Command::new("/system/bin/getprop")
+                .arg("sys.user.0.ce_available")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+                .unwrap_or(false);
+            if ce_ready {
+                return;
+            }
+            let probe = Path::new("/sdcard/Android/.SURFING_FBE_PROBE");
+            if fs::write(probe, b"").is_ok() {
+                let _ = fs::remove_file(probe);
+                return;
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn auto_start_if_enabled(state: &Arc<Mutex<DaemonState>>) {
+    let Ok(mut st) = state.lock() else {
+        return;
+    };
+    if st.is_manual_mode() || st.is_module_disabled() {
+        st.record_log(
+            LogChannel::Surfd,
+            "INFO",
+            "检测到 manual 或 disable 标记，跳过自动拉起",
+        );
+        return;
+    }
+
+    match st.core.start() {
+        Ok(pid) => {
+            st.desired_running = true;
+            st.supervisor.record_healthy();
+            st.emit_core_state(CoreState::Running, Some(pid));
+            st.record_log(
+                LogChannel::Mihomo,
+                "INFO",
+                format!("开机自动启动核心 PID={pid}"),
+            );
+            let ctx = st.build_runtime_ctx();
+            let cfg = st.config.clone();
+            match st.firewall.enable(&cfg, &ctx) {
+                Ok(out) => {
+                    st.emit_firewall_phase();
+                    for warn in &out.warnings {
+                        st.record_log(LogChannel::Firewall, "WARN", warn.clone());
+                    }
+                    st.record_log(
+                        LogChannel::Firewall,
+                        "INFO",
+                        format!(
+                            "开机防火墙启用成功 method={}",
+                            out.effective_method.as_str()
+                        ),
+                    );
+                }
+                Err(e) => {
+                    st.emit_firewall_phase();
+                    st.record_log(
+                        LogChannel::Firewall,
+                        "ERROR",
+                        format!("开机防火墙启用失败（已自动回滚）：{e}"),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            st.record_log(
+                LogChannel::Mihomo,
+                "ERROR",
+                format!("开机启动核心失败：{e}"),
+            );
+        }
+    }
+}
+
+fn run_event_watch_loop(state: Arc<Mutex<DaemonState>>, paths: WatchPaths) {
+    let mut watcher = match EventWatcher::new(paths.clone()) {
+        Ok(w) => {
+            if let Ok(mut st) = state.lock() {
+                st.record_log(
+                    LogChannel::Watch,
+                    "INFO",
+                    format!(
+                        "事件监听已启动（inotify=true, netlink_enabled={}）",
+                        w.netlink_enabled()
+                    ),
+                );
+            }
+            w
+        }
+        Err(e) => {
+            if let Ok(mut st) = state.lock() {
+                st.record_log(
+                    LogChannel::Watch,
+                    "ERROR",
+                    format!("事件监听初始化失败，watch 线程退出：{e}"),
+                );
+            }
+            return;
+        }
+    };
+    let mut debouncer = EventDebouncer::new(Duration::from_millis(300));
+
+    loop {
+        let poll_timeout = if debouncer.has_pending() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(5)
+        };
+        match watcher.poll_events(poll_timeout) {
+            Ok(raw_events) => {
+                let now = Instant::now();
+                for ev in raw_events {
+                    debouncer.push(ev, now);
+                }
+            }
+            Err(_) => {
+                // 避免持久错误导致忙转 100% CPU
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+
+        let ready = debouncer.drain_ready(Instant::now());
+        for ev in ready {
+            handle_watch_event(&state, &paths, ev);
+        }
+    }
+}
+
+fn handle_watch_event(state: &Arc<Mutex<DaemonState>>, paths: &WatchPaths, ev: WatchEvent) {
+    match ev {
+        WatchEvent::DisableFileChanged { disabled } => {
+            let Ok(mut st) = state.lock() else { return };
+            if st.is_manual_mode() {
+                return;
+            }
+            if disabled {
+                st.record_log(
+                    LogChannel::Watch,
+                    "WARN",
+                    "检测到 disable 标记创建，停用服务",
+                );
+                st.desired_running = false;
+                let _ = st.core.stop();
+                st.emit_core_state(CoreState::Stopped, None);
+                let cfg = st.config.clone();
+                let _ = st.firewall.disable(&cfg);
+                st.wifi_bypassed = false;
+                st.emit_firewall_phase();
+            } else {
+                st.record_log(
+                    LogChannel::Watch,
+                    "INFO",
+                    "检测到 disable 标记移除，启用服务",
+                );
+                if let Ok(pid) = st.core.start() {
+                    st.desired_running = true;
+                    st.supervisor.record_healthy();
+                    st.emit_core_state(CoreState::Running, Some(pid));
+                    st.record_log(LogChannel::Mihomo, "INFO", format!("核心已启动 PID={pid}"));
+                    let ctx = st.build_runtime_ctx();
+                    let cfg = st.config.clone();
+                    if let Ok(out) = st.firewall.enable(&cfg, &ctx) {
+                        for warn in &out.warnings {
+                            st.record_log(LogChannel::Firewall, "WARN", warn.clone());
+                        }
+                    }
+                    st.emit_firewall_phase();
+                }
+            }
+        }
+        WatchEvent::HostsChanged { exists } => {
+            let hosts_file = paths.hosts_dir.join("hosts");
+            if exists {
+                sync_hosts_mount(&hosts_file);
+            } else {
+                let _ = Command::new("/system/bin/umount")
+                    .args(["-l", "/system/etc/hosts"])
+                    .status();
+            }
+            if let Ok(mut st) = state.lock() {
+                st.record_log(
+                    LogChannel::Watch,
+                    "INFO",
+                    format!("hosts 文件变更（exists={exists}），已同步系统映射"),
+                );
+            }
+        }
+        WatchEvent::PackagesListChanged => {
+            if let Ok(mut st) = state.lock() {
+                st.reload_pkg_cache();
+                st.record_log(
+                    LogChannel::Watch,
+                    "INFO",
+                    "packages.list 变动，已刷新 UID 缓存",
+                );
+            }
+        }
+        WatchEvent::NetworkChanged { summary } => {
+            let (api_client_opt, net_ctrl_cfg) = {
+                let Ok(mut st) = state.lock() else { return };
+                let (v4, v6) = st.firewall.sys().list_local_ips();
+                let _ = st.firewall.sync_local_ips(&v4, &v6, false);
+                let client = if st.desired_running {
+                    Some(st.core.api_client())
+                } else {
+                    None
+                };
+                let net_cfg = if st.config.network_control.enable
+                    && !st.is_manual_mode()
+                    && !st.is_module_disabled()
+                {
+                    Some(st.config.network_control.clone())
+                } else {
+                    None
+                };
+                (client, net_cfg)
+            };
+
+            // 锁外执行核心连接清理与 WiFi 状态探测（避免 dumpsys wifi / HTTP 阻塞全局锁）
+            if let Some(client) = api_client_opt {
+                if client.get_version().is_ok() {
+                    let _ = client.close_all_connections();
+                }
+            }
+            let wifi_opt = net_ctrl_cfg.as_ref().map(|_| probe_wifi_status());
+
+            let Ok(mut st) = state.lock() else { return };
+            if let (Some(net_cfg), Some(wifi)) = (net_ctrl_cfg, wifi_opt) {
+                match evaluate_network_policy(&net_cfg, &wifi) {
+                    BypassDecision::AllowProxy => {
+                        if st.wifi_bypassed {
+                            if net_cfg.bypass_via_iptables {
+                                st.firewall.bypass_disable();
+                                st.wifi_bypassed = false;
+                            } else {
+                                match st.core.start() {
+                                    Ok(pid) => {
+                                        st.emit_core_state(CoreState::Running, Some(pid));
+                                        if st.firewall.gate_state()
+                                            != surf_proto::GateState::Unknown
+                                        {
+                                            let _ = st.firewall.arm();
+                                        }
+                                        st.emit_firewall_phase();
+                                        st.wifi_bypassed = false;
+                                    }
+                                    Err(e) => {
+                                        st.record_log(
+                                            LogChannel::Mihomo,
+                                            "ERROR",
+                                            format!("退出旁路恢复核心失败：{e}"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BypassDecision::BypassByIptables => {
+                        if !st.wifi_bypassed && st.firewall.bypass_enable().is_ok() {
+                            st.wifi_bypassed = true;
+                        }
+                    }
+                    BypassDecision::BypassByStopCore => {
+                        if !st.wifi_bypassed {
+                            let _ = st.core.stop();
+                            st.emit_core_state(CoreState::Stopped, None);
+                            if st.firewall.gate_state() != surf_proto::GateState::Unknown {
+                                let _ = st.firewall.disarm();
+                            }
+                            st.emit_firewall_phase();
+                            st.wifi_bypassed = true;
+                        }
+                    }
+                    BypassDecision::Disabled => {}
+                }
+            }
+
+            let bypassed = st.wifi_bypassed;
+            st.push_event(
+                "network.changed",
+                DaemonEventPayload::NetworkChanged {
+                    summary,
+                    wifi_bypassed: bypassed,
+                },
+            );
+        }
+    }
+}
+
+fn run_core_supervisor_loop(state: Arc<Mutex<DaemonState>>) {
+    loop {
+        thread::sleep(Duration::from_secs(10));
+        let mut backoff: Option<Duration> = None;
+
+        // 阶段 1：短锁检查预期状态、回收僵尸进程并提取探活客户端
+        let probe_client = {
+            let Ok(mut st) = state.lock() else { continue };
+            if !st.desired_running
+                || st.wifi_bypassed
+                || st.is_manual_mode()
+                || st.is_module_disabled()
+            {
+                continue;
+            }
+            let _ = st.core.reap_if_exited();
+            let status = st.core.status();
+            if status.state == CoreState::Running {
+                Some(st.core.api_client())
+            } else {
+                None
+            }
+        };
+
+        // 阶段 2：锁外执行 HTTP 探活，避免核心假死时持全局锁阻塞 5s
+        let is_alive = probe_client.is_some_and(|client| client.get_version().is_ok());
+
+        // 阶段 3：短锁更新监督状态
+        if let Ok(mut st) = state.lock() {
+            if !st.desired_running
+                || st.wifi_bypassed
+                || st.is_manual_mode()
+                || st.is_module_disabled()
+            {
+                continue;
+            }
+            if is_alive {
+                st.supervisor.record_healthy();
+                continue;
+            }
+
+            match st.supervisor.record_failure() {
+                Some(delay) => {
+                    let fails = st.supervisor.consecutive_failures();
+                    st.record_log(
+                        LogChannel::Mihomo,
+                        "WARN",
+                        format!("检测到核心异常停止（第 {fails} 次），将在 {delay:?} 后尝试重启"),
+                    );
+                    backoff = Some(delay);
+                }
+                None => {
+                    st.record_log(
+                        LogChannel::Firewall,
+                        "ERROR",
+                        "核心连续崩溃超过 3 次，自动执行 disarm() 放行直连防止断网锁死",
+                    );
+                    st.desired_running = false;
+                    st.emit_core_state(CoreState::Degraded, None);
+                    if st.firewall.disarm().is_err() {
+                        let cfg = st.config.clone();
+                        st.firewall.rollback(&cfg);
+                    }
+                    st.emit_firewall_phase();
+                }
+            }
+        }
+
+        if let Some(delay) = backoff {
+            thread::sleep(delay);
+            if let Ok(mut st) = state.lock() {
+                if st.desired_running && !st.wifi_bypassed {
+                    if let Ok(pid) = st.core.start() {
+                        st.emit_core_state(CoreState::Running, Some(pid));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sync_hosts_mount(hosts_file: &Path) {
+    if !hosts_file.exists() {
+        return;
+    }
+    let _ = Command::new("/system/bin/umount")
+        .args(["-l", "/system/etc/hosts"])
+        .status();
+    let _ = Command::new("/system/bin/mount")
+        .args([
+            "-o",
+            "bind",
+            &hosts_file.to_string_lossy(),
+            "/system/etc/hosts",
+        ])
+        .status();
+}

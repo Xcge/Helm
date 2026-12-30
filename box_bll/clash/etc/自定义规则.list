@@ -1,0 +1,110 @@
+# 这里可指定你需自定义放行
+# 为 Classical 类型 Text 格式
+
+# 示例: 仅删除下方注释号即可，注意是删除#
+#DOMAIN-SUFFIX,example.com
+#IP-CIDR,192.168.0.0/16
+#DOMAIN,dl.google.com
+
+DOMAIN,api.installer.xiaomi.com
+
+DOMAIN-SUFFIX,xtracloud.net
+
+# IMS / VoWiFi MCC/MNC
+DOMAIN-SUFFIX,3gppnetwork.org
+DOMAIN-SUFFIX,ims
+DOMAIN-SUFFIX,epdg
+DOMAIN-SUFFIX,wlan.epc
+DOMAIN-SUFFIX,ims.mnc
+DOMAIN-SUFFIX,ims.mcc
+DOMAIN-SUFFIX,epdg.epc
+
+# ===== 国内软件强制直连（避免被官方策略组误送海外节点）=====
+# 抖音 / 今日头条 / 西瓜（字节系）
+DOMAIN-SUFFIX,douyin.com
+DOMAIN-SUFFIX,ixigua.com
+DOMAIN-SUFFIX,snssdk.com
+DOMAIN-SUFFIX,douyinvod.com
+DOMAIN-SUFFIX,byteimg.com
+DOMAIN-SUFFIX,bytecdn.cn
+DOMAIN-SUFFIX,pstatp.com
+DOMAIN-SUFFIX,zijieapi.com
+# 哔哩哔哩
+DOMAIN-SUFFIX,bilibili.com
+DOMAIN-SUFFIX,bilibili.tv
+DOMAIN-SUFFIX,b23.tv
+DOMAIN-SUFFIX,bilivideo.com
+DOMAIN-SUFFIX,biliapi.net
+# 小红书
+DOMAIN-SUFFIX,xiaohongshu.com
+DOMAIN-SUFFIX,xhscdn.com
+
+# 抖音评论/图片API补充（2026-12-15：amemv.com 走海外导致评论区图片转圈）
+DOMAIN-SUFFIX,amemv.com
+DOMAIN-SUFFIX,bytedanceapi.com
+DOMAIN-SUFFIX,bytecdn.com
+DOMAIN-SUFFIX,bdxigua.com
+
+# 抖音缩略图CDN补充（2026-12-15：douyinpic.com 走海外导致预览小图加载不出）
+DOMAIN-SUFFIX,douyinpic.com
+DOMAIN-SUFFIX,douyinstatic.com
+DOMAIN-SUFFIX,douyinhd.com
+
+# 抖音直播拉流CDN补充(2026-12-17: live走bytegecko.com)
+DOMAIN-SUFFIX,bytegecko.com
+
+# ---- 补漏 2026-12-22: 官方DouYin_域截胡 + bytedance分类无官方规则集 ----
+# 直播/视频CDN
+DOMAIN-SUFFIX,bytegeckoext.com
+DOMAIN-SUFFIX,bytecdntp.com
+DOMAIN-SUFFIX,douyincdn.com
+DOMAIN-SUFFIX,douyinliving.com
+DOMAIN-SUFFIX,bytecdn.net
+DOMAIN-SUFFIX,bytedcdn.com
+# 西瓜/头条/汽水
+DOMAIN-SUFFIX,bdxiguaimg.com
+DOMAIN-SUFFIX,bdxiguavod.com
+DOMAIN-SUFFIX,toutiao.com
+DOMAIN-SUFFIX,toutiaoapi.com
+DOMAIN-SUFFIX,qishui.com
+
+# ---- 补漏 2026-12-22: 小红书CDN(官方XiaoHongShu_域组截胡) ----
+DOMAIN-SUFFIX,redelight.cn
+DOMAIN-SUFFIX,rednote.com
+DOMAIN-SUFFIX,rednote.com.my
+DOMAIN-SUFFIX,rednotecdn.com
+DOMAIN-SUFFIX,rnote.com
+DOMAIN-SUFFIX,xhscdn.net
+DOMAIN-SUFFIX,xhslink.com
+DOMAIN-SUFFIX,xhsrcdn.com
+
+# ---- 补漏 2026-12-22: B站全部域名走国内(官方BiliBili_域组截胡) ----
+DOMAIN-SUFFIX,acg.tv
+DOMAIN-SUFFIX,acgvideo.com
+DOMAIN-SUFFIX,animetamashi.cn
+DOMAIN-SUFFIX,animetamashi.com
+DOMAIN-SUFFIX,anitama.cn
+DOMAIN-SUFFIX,anitama.net
+DOMAIN-SUFFIX,bigfun.cn
+DOMAIN-SUFFIX,bigfunapp.cn
+DOMAIN-SUFFIX,bili22.cn
+DOMAIN-SUFFIX,bili2233.cn
+DOMAIN-SUFFIX,bili23.cn
+DOMAIN-SUFFIX,bili33.cn
+DOMAIN-SUFFIX,biliapi.com
+DOMAIN-SUFFIX,bilibili.cc
+DOMAIN-SUFFIX,bilibili.cn
+DOMAIN-SUFFIX,bilibili.net
+DOMAIN-SUFFIX,bilibilipay.cn
+DOMAIN-SUFFIX,bilibilipay.com
+DOMAIN-SUFFIX,bilicomic.com
+DOMAIN-SUFFIX,bilicomics.com
+DOMAIN-SUFFIX,biligo.com
+DOMAIN-SUFFIX,biliintl.com
+DOMAIN-SUFFIX,dreamcast.hk
+DOMAIN-SUFFIX,huasheng.cn
+DOMAIN-SUFFIX,im9.com
+DOMAIN-SUFFIX,maoer.com
+DOMAIN-SUFFIX,missevan.com
+DOMAIN-SUFFIX,updream.cn
+DOMAIN-SUFFIX,yo9.com

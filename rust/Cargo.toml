@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/surf-proto",
+    "crates/surf-config",
+    "crates/surf-net",
+    "crates/surf-proc",
+    "crates/surf-watch",
+    "crates/surfd",
+]
+
+[workspace.package]
+version = "8.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+authors = ["Surfing Refactor Contributors"]
+rust-version = "1.80"
+
+[workspace.dependencies]
+surf-proto = { path = "crates/surf-proto" }
+surf-config = { path = "crates/surf-config" }
+surf-net = { path = "crates/surf-net" }
+surf-proc = { path = "crates/surf-proc" }
+surf-watch = { path = "crates/surf-watch" }
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+ipnet = { version = "2", features = ["serde"] }
+sha2 = "0.10"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,16 @@
+# Surfing v8 最小权限 SELinux 规则（兼容 KernelSU ksud / Magisk magiskpolicy / APatch apd）
+# 1. 允许守护进程写 netfilter conntrack 超时参数
+allow ksu proc_net file { read write open getattr }
+allow su proc_net file { read write open getattr }
+
+# 2. 为 /dev/.surfing/surfd.sock 定义专属 mlstrustedobject 类型，突破 Android 17 MLS 沙盒隔离，
+#    仅放行 surfd.sock（mihomo.sock 仍由 device:sock_file + DAC 0660 双重隔离；
+#    surfd.sock 入口由内核 SO_PEERCRED + APK v2/v3 证书 SHA-256 严格鉴权）
+type surfd_socket file_type
+attradd surfd_socket mlstrustedobject
+allow surfd_socket tmpfs filesystem associate
+allow ksu surfd_socket sock_file { create bind unlink setattr getattr read write open }
+allow su surfd_socket sock_file { create bind unlink setattr getattr read write open }
+allow untrusted_app_all surfd_socket sock_file { write getattr }
+allow untrusted_app_all ksu unix_stream_socket connectto
+allow untrusted_app_all su unix_stream_socket connectto

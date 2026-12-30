@@ -1,0 +1,542 @@
+package com.surfing.app.feature.overview
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.surfing.app.core.designsystem.DelayBadge
+import com.surfing.app.core.designsystem.HyperCard
+import com.surfing.app.core.designsystem.HyperCardShape
+import com.surfing.app.core.designsystem.HyperOsTokens
+import com.surfing.app.core.designsystem.HyperSectionHeader
+import com.surfing.app.core.designsystem.HyperSegmentedControl
+import com.surfing.app.core.designsystem.HyperSwitchRow
+import com.surfing.app.core.designsystem.OfflineFallbackBanner
+import com.surfing.app.data.ConnectivityProbeItem
+import com.surfing.app.data.ProxyMethodOption
+import java.util.Locale
+
+@Composable
+fun OverviewScreen(
+    state: OverviewUiState,
+    onToggleMaster: (Boolean) -> Unit,
+    onToggleGate: () -> Unit,
+    onRestartCore: () -> Unit,
+    onNavigateNodes: () -> Unit,
+    onTestPrimaryDelay: () -> Unit,
+    onStartConnectivityPolling: () -> Unit,
+    onStopConnectivityPolling: () -> Unit,
+    onRefreshConnectivityNow: () -> Unit,
+    onSelectMethod: (ProxyMethodOption) -> Unit,
+    onSelectClashMode: (String) -> Unit,
+    onToggleIpv6: (Boolean) -> Unit,
+    onToggleWifiBypass: (Boolean) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val busy = state.busyLabel != null
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // 严格绑定总览页前台生命周期：进入/回前台立即测一次并 15s 自动刷新，切 Tab 或退后台立刻停止
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    onStartConnectivityPolling()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    onStopConnectivityPolling()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            onStopConnectivityPolling()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        if (state.isOfflineFallback) {
+            OfflineFallbackBanner(onClick = onRefresh)
+        }
+
+        state.errorMessage?.let { msg ->
+            HyperCard(
+                containerColor = HyperOsTokens.Danger.copy(alpha = 0.10f),
+                contentPaddingDp = 14,
+                onClick = onRefresh,
+            ) {
+                Text(
+                    text = "通信提示（点此重试）",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = HyperOsTokens.Danger,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+
+        // 1. Hero 渐变主开关卡片
+        HeroStatusCard(
+            state = state,
+            busy = busy,
+            onToggleMaster = onToggleMaster,
+            onToggleGate = onToggleGate,
+            onRestartCore = onRestartCore,
+        )
+
+        // 2. 当前出口卡片（含节点延迟 + Huawei / Google / Cloudflare 前台动态连通性）
+        HyperSectionHeader(
+            title = "当前出口",
+            actionLabel = "切换节点 →",
+            onActionClick = onNavigateNodes,
+        )
+        HyperCard(onClick = onNavigateNodes) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = state.primaryNodeName ?: if (state.isRunning) "未读取到节点信息" else "核心未运行",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    val groupText = state.primaryGroupName?.let { "策略组：$it" } ?: "点击进入节点页查看"
+                    val protoText = state.primaryNodeProtocol?.let { " · $it" }.orEmpty()
+                    Text(
+                        text = groupText + protoText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val canTestPrimary = state.isRunning &&
+                    !state.primaryNodeName.isNullOrBlank() &&
+                    !state.primaryNodeProtocol.equals("Direct", ignoreCase = true)
+                DelayBadge(
+                    delayMs = state.primaryNodeDelayMs,
+                    testing = state.isTestingPrimaryDelay,
+                    onClick = if (canTestPrimary) onTestPrimaryDelay else null,
+                )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 10.dp),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+            )
+
+            ConnectivityProbesRow(
+                probes = state.connectivityProbes,
+                onRefreshClick = onRefreshConnectivityNow,
+            )
+        }
+
+        // 3. 透明代理方式
+        HyperSectionHeader(title = "透明代理方式（surfd.toml）")
+        HyperCard(contentPaddingDp = 12) {
+            HyperSegmentedControl(
+                options = ProxyMethodOption.entries.map { it to it.label },
+                selected = state.activeMethod,
+                onSelect = onSelectMethod,
+                enabled = !busy && state.status != null,
+            )
+        }
+
+        // 4. 分流模式
+        HyperSectionHeader(title = "分流模式（mihomo）")
+        HyperCard(contentPaddingDp = 12) {
+            HyperSegmentedControl(
+                options = listOf(
+                    "rule" to "规则分流",
+                    "global" to "全局代理",
+                    "direct" to "全局直连",
+                ),
+                selected = state.clashMode,
+                onSelect = onSelectClashMode,
+                enabled = !busy && state.isRunning,
+            )
+        }
+
+        // 5. 运行状态双列指标卡
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            val rssText = state.status?.coreRssKb?.let { kb ->
+                String.format(Locale.US, "%.1f MB", kb / 1024.0)
+            } ?: "--"
+            val pidSub = state.status?.corePid?.let { "PID $it · UDS 就绪" } ?: "核心未启动"
+            MetricCard(
+                modifier = Modifier.weight(1f),
+                label = "mihomo 内存 (RSS)",
+                value = rssText,
+                sub = pidSub,
+            )
+
+            val ipv6Val = if (state.status?.ipv6Enabled == true) "IPv6 已开启" else "IPv6 已禁用"
+            val wifiSub = when {
+                state.wifi?.connected == true -> "Wi-Fi：${state.wifi.ssid ?: "已连接"}"
+                state.wifi != null -> "当前：蜂窝 / 未连 Wi-Fi"
+                else -> "网络状态待刷新"
+            }
+            MetricCard(
+                modifier = Modifier.weight(1f),
+                label = "网络与双栈",
+                value = ipv6Val,
+                sub = wifiSub,
+            )
+        }
+
+        // 6. 快捷网络策略开关
+        HyperCard {
+            HyperSwitchRow(
+                title = "IPv6 透明代理",
+                subtitle = "启用 SURF_FAKE6 双栈接管；关闭时自动挂载防泄露链",
+                checked = state.status?.ipv6Enabled == true,
+                onCheckedChange = onToggleIpv6,
+                enabled = !busy && state.status != null,
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 4.dp),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+            )
+            HyperSwitchRow(
+                title = "Wi-Fi 自动旁路",
+                subtitle = if (state.status?.wifiBypassed == true) {
+                    "当前已触发 NET_BYPASS 直连旁路"
+                } else {
+                    "命中黑名单 SSID/BSSID 时自动旁路直连"
+                },
+                checked = state.wifiControlEnabled,
+                onCheckedChange = onToggleWifiBypass,
+                enabled = !busy && state.status != null,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun HeroStatusCard(
+    state: OverviewUiState,
+    busy: Boolean,
+    onToggleMaster: (Boolean) -> Unit,
+    onToggleGate: () -> Unit,
+    onRestartCore: () -> Unit,
+) {
+    val isRunning = state.isRunning
+    val isPaused = isRunning && !state.isGateArmed
+
+    val bgBrush = when {
+        !isRunning -> null
+        isPaused -> Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFB45309)))
+        else -> Brush.linearGradient(listOf(Color(0xFF0D84FF), Color(0xFF2563EB)))
+    }
+    val contentColor = if (isRunning) Color.White else MaterialTheme.colorScheme.onSurface
+    val subColor = if (isRunning) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
+    val dotColor = when {
+        !isRunning -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+        isPaused -> Color(0xFFFDE68A)
+        else -> Color(0xFF4ADE80)
+    }
+
+    val titleText = state.busyLabel ?: when {
+        !isRunning -> "代理已停止"
+        isPaused -> "已暂停（门控直连）"
+        else -> "代理运行中"
+    }
+    val metaText = when {
+        state.status == null -> "正在等待守护进程响应..."
+        !isRunning -> "防火墙规则已清零 · 直连上网中"
+        isPaused -> "${state.status.proxyMethod} · SURF_GATE_OFF · 保留常驻链"
+        else -> "${state.status.proxyMethod} · 防火墙 ${state.status.firewallPhase.name} · 已运行 ${formatUptime(state.status.uptimeSecs)}"
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = HyperCardShape,
+        color = if (bgBrush == null) MaterialTheme.colorScheme.surface else Color.Transparent,
+        shadowElevation = if (isRunning) 4.dp else 1.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (bgBrush != null) Modifier.background(bgBrush) else Modifier)
+                .padding(18.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(dotColor),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = titleText,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = contentColor,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = metaText,
+                        fontSize = 12.sp,
+                        color = subColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Switch(
+                    checked = isRunning,
+                    onCheckedChange = onToggleMaster,
+                    enabled = !busy,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = Color.White.copy(alpha = 0.30f),
+                        uncheckedThumbColor = Color.White,
+                        uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    ),
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                HeroPillButton(
+                    modifier = Modifier.weight(1f),
+                    text = when {
+                        !isRunning -> "未启用门控"
+                        isPaused -> "恢复代理"
+                        else -> "暂停直连"
+                    },
+                    onColoredCard = isRunning,
+                    enabled = !busy && isRunning,
+                    onClick = onToggleGate,
+                )
+                HeroPillButton(
+                    modifier = Modifier.weight(1f),
+                    text = "重启核心",
+                    onColoredCard = isRunning,
+                    enabled = !busy && isRunning,
+                    onClick = onRestartCore,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroPillButton(
+    text: String,
+    onColoredCard: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bg = if (onColoredCard) {
+        Color.White.copy(alpha = 0.20f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant
+    }
+    val fg = if (onColoredCard) {
+        Color.White
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(13.dp))
+            .background(bg)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (enabled) fg else fg.copy(alpha = 0.5f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun MetricCard(
+    label: String,
+    value: String,
+    sub: String,
+    modifier: Modifier = Modifier,
+) {
+    HyperCard(modifier = modifier, contentPaddingDp = 15) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = value,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = sub,
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun ConnectivityProbesRow(
+    probes: List<ConnectivityProbeItem>,
+    onRefreshClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onRefreshClick),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (probe in probes) {
+            val (dotColor, valueColor, valueText) = when {
+                probe.isTesting && probe.delayMs == null ->
+                    Triple(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary, "测速中")
+                probe.delayMs == null ->
+                    Triple(
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                        MaterialTheme.colorScheme.onSurfaceVariant,
+                        "--",
+                    )
+                probe.delayMs < 0 ->
+                    Triple(HyperOsTokens.Danger, HyperOsTokens.Danger, "超时")
+                probe.delayMs < 200 ->
+                    Triple(HyperOsTokens.Success, HyperOsTokens.Success, "${probe.delayMs}ms")
+                probe.delayMs < 500 ->
+                    Triple(HyperOsTokens.Warning, HyperOsTokens.Warning, "${probe.delayMs}ms")
+                else ->
+                    Triple(HyperOsTokens.Danger, HyperOsTokens.Danger, "${probe.delayMs}ms")
+            }
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Text(
+                        text = probe.target.label,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = valueText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = valueColor,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+private fun formatUptime(secs: Long): String {
+    if (secs < 60) return "${secs}秒"
+    val mins = (secs / 60) % 60
+    val hours = secs / 3600
+    return if (hours > 0) "${hours}小时 ${mins}分" else "${mins}分钟"
+}
