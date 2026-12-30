@@ -1,112 +1,197 @@
-<h1 align="center">Helm v8.2 (Rust Core + Native Compose App)</h1>
+<div align="center">
 
-<p align="center">
-  <strong>Modern Android (13 ~ 17) Transparent Proxy Daemon & Native Minimalist Control Panel (Stable)</strong><br>
-  KernelSU · Magisk · APatch | Static Rust Daemon <code>helmd</code> + Bundled Jetpack Compose Native App
+<h1>Helm 透明代理控制面板</h1>
+
+<p><strong>Rust 原生重构 · 双核秒级热插拔 · 极致轻快与零妥协安全</strong></p>
+
+<p>
+  <img src="https://img.shields.io/badge/Helm-v8.2.0-2563EB?style=flat-square" alt="Helm v8.2.0" />
+  <img src="https://img.shields.io/badge/Core-Rust%20Static%20Daemon-EA580C?style=flat-square" alt="Rust Static Daemon" />
+  <img src="https://img.shields.io/badge/Dual--Core-Mihomo%20%E2%86%94%20Meow--RS-0EA5E9?style=flat-square" alt="Dual-Core" />
+  <img src="https://img.shields.io/badge/Android-17%20%C2%B7%20HyperOS%204-10B981?style=flat-square" alt="Android 17 HyperOS 4" />
+  <img src="https://img.shields.io/badge/Root-KernelSU%20%C2%B7%20Magisk%20%C2%B7%20APatch-6366F1?style=flat-square" alt="Root Support" />
 </p>
 
-<p align="center">
-  <strong>English</strong> · <a href="./README_CN.md">简体中文</a> · <a href="./docs/control-commands.md">CLI Control Manual (CN)</a>
+<p>
+  <strong>简体中文</strong> · <a href="./README_EN.md">English</a> · <a href="./docs/control-commands.md">CLI 控制与排障手册</a> · <a href="https://github.com/Xcge/Helm/releases/latest">下载最新版</a>
 </p>
+
+</div>
+
+> 彻底告别旧版 Shell 脚本与多路 `inotifyd` 常驻进程！Helm 以约 **1.5 MB** 全静态 Rust 守护核心（`helmd`，`#![forbid(unsafe_code)]`）统一编排 Netfilter 双栈防火墙、配置事务与私有 UDS 鉴权，并首创 **Mihomo (Go) ⇄ Meow-RS (Rust)** 双核热插拔架构：同一时刻仅运行一颗核心，闲置零开销，切换约 **2.7 s** 不掉线，异常自动回滚。
+
+| `2.7 MB` | `-70%` | `-72%` | `2.7 s` |
+| :---: | :---: | :---: | :---: |
+| Rust 守护进程常驻内存<br>（`helmd`，精简至 1 进程） | 核心物理内存最高降幅<br>（176.6 → 52.1 MB） | Rust 内核二进制体积缩小<br>（61.0 → 17.1 MB） | 双核无感热切换耗时<br>（失败自动回滚） |
 
 ---
 
-## Overview
+## 真机实测性能跃升
 
-**Helm v8.2** is a ground-up Rust + Jetpack Compose transparent proxy suite inspired by [GitMetaio/Surfing](https://github.com/GitMetaio/Surfing) (GPL-3.0) and powered by [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo). Field-verified on **Android 17 (HyperOS 4, GKI 6.1, KernelSU 3.0)**, it delivers clean architecture, zero WebView bloat, and production-grade safety:
+> 实测环境：**小米 14 Ultra · Android 17（HyperOS 4）· 内核 6.1.157 · KernelSU 3.0**
 
-- **Single Static Rust Daemon (`helmd` / `helmctl`)**: A ~1.4 MB statically linked `aarch64-unknown-linux-musl` multi-call binary (`#![forbid(unsafe_code)]`) replacing legacy shell scripts and multiple `inotifyd` watchers, complete with kernel `flock` locking, fixed-size rotating logs (2 MB × 3), process supervision, and 6-way concurrent single-connection HTTP proxying for fast group delay testing.
-- **Full-Mode Transparent Proxy & Instant Gate Fast-Path**: Supports **TPROXY (TCP+UDP)**, **REDIRECT (TCP)**, **TUN**, and **MIXED** modes with IPv4/IPv6 dual-stack routing. Firewall rules are compiled via a typed `RulePlan` IR and fed atomically to `iptables-restore --noflush --wait`, featuring instant `HELM_GATE` pause/resume (`disarm` / `arm`) without restarting `mihomo`, plus automatic rollback and `tether_offload` restoration on failure.
-- **All-in-One Flashable ZIP with Zero-Background Native App**: Bundles the signed **Kotlin + Jetpack Compose + Material 3** companion app (~2.4 MB R8 release APK) directly inside the module ZIP. Flashing automatically installs/updates the app and enrolls its rootless UDS certificate whitelist. Supports Android 17 Edge-to-Edge bars, Predictive Back, and a Quick Settings `TileService`, releasing its IPC socket 5 seconds after backgrounding with zero resident services.
-- **Hardened Control Plane & Rootless UDS Auth**:
-  - `mihomo` control API is confined to a private Unix socket (`/dev/.helm/core.sock`, `0660 root:net_admin`); `config.yaml` and `helmd.toml` are locked to `0640` and `run/` to `0750` (`root:net_admin`).
-  - The companion APK connects directly to `/dev/.helm/helmd.sock` (SELinux `mlstrustedobject` type `helmd_socket`) and is authenticated via kernel **`SO_PEERCRED` + pure-Rust APK Signature Scheme v2/v3 certificate SHA-256 pinning**, requiring zero Root permission during daily use.
-  - Configuration commits execute inside an atomic transaction pipeline: **generic proxy-group compatibility wrapping → typed / `mihomo -t` dry-run validation → 5 rolling snapshots → `fsync` + atomic `rename` → hot-reload with automatic rollback**.
+### 核心稳态物理内存（VmRSS）
+
+| 方案 | 稳态内存 | 对比说明 |
+| :--- | :---: | :--- |
+| Mihomo 标准常驻 | `176.6 MB` | 基准 |
+| Mihomo 调优轻量化后 | `86.7 MB` | 内存优化（`GOMEMLIMIT` / GC 调优） |
+| **Meow-RS (Rust) 稳态** | **`52.1 MB`** | **最高节省 70%** |
+
+### 代理内核二进制体积（ARM64）
+
+| 内核 | 文件体积 | 对比说明 |
+| :--- | :---: | :--- |
+| Mihomo (`Go`) | `61.0 MB`（64,007,896 B） | 基准 |
+| **Meow-RS (`Rust musl`)** | **`17.1 MB`（17,948,200 B）** | **缩小 72%** |
+
+### 控制面常驻监听进程数
+
+| 方案 | 常驻进程数 | 说明 |
+| :--- | :---: | :--- |
+| 旧版 Shell + `inotifyd` | `4 个进程` | 多路脚本监听、易引发 fork/exec 风暴 |
+| **Helm `helmd`（Rust）** | **`1 个进程`** | **精简 75%**，单进程防抖监听 |
 
 ---
 
-## Repository Layout
+## 双核热插拔引擎
+
+平时仅运行一颗代理核心，闲置核心 **0 MB 内存 / 0% CPU**；切换时通过配置事务与健康探测热插拔，约 **2.7~3.8 s** 无感完成，探测失败自动回滚。
+
+| 对比维度 | Mihomo（主力核心 · Go） | Meow-RS（性能核 · Rust） |
+| :--- | :--- | :--- |
+| **定位** | 稳健通用，全协议兼容 | 极致省内存，轻量常驻 |
+| **二进制体积** | `61.0 MB` | `17.1 MB` |
+| **稳态物理内存** | `~86.7 MB`（含 `GOMEMLIMIT` 调优） | `52~57 MB`（内置 mimalloc v2） |
+| **协议覆盖 / GC** | `100%` 基准 | `0 ms` GC 停顿 |
+
+---
+
+## 系统数据流架构
+
+```mermaid
+flowchart LR
+  APP["Kotlin Compose APK<br/>com.helm.app · 2.6 MB"]
+  DAEMON["helmd 守护进程<br/>Rust · 1.5 MB / 2.7 MB RSS · UDS 鉴权"]
+  CORE["Mihomo / Meow-RS<br/>双核热插拔 · 单核运行"]
+  NET["Linux Netfilter<br/>TPROXY · 双栈 · 毫秒门控"]
+
+  APP <-->|"SO_PEERCRED + APK 验签"| DAEMON
+  DAEMON <-->|"core.sock (0660)"| CORE
+  DAEMON -->|"RulePlan IR"| NET
+  CORE <--> NET
+```
+
+- **全模式透明代理与毫秒门控**：支持 **TPROXY（TCP+UDP）**、**REDIRECT（TCP）**、**TUN**、**MIXED** 与 IPv4/IPv6 双栈接管；通过 `HELM_GATE` 瞬时放行/恢复且核心零重启，异常自动回滚并复原 `tether_offload`。
+- **生产级安全收敛**：`core.sock`（`0660 root:net_admin`）、`config.yaml` / `helmd.toml`（`0640`）、`run/`（`0750`），杜绝 `0.0.0.0:9090` 无鉴权暴露；APK 通过 SELinux `helmd_socket` 直连 `/dev/.helm/helmd.sock`，内核 **`SO_PEERCRED` + 纯 Rust APK v2/v3 证书 SHA-256** 双因子鉴权，日常免 Root 使用。
+- **原子配置事务**：**通用策略组兼容包壳 → 强类型 / `-t` 预检 → 最多 5 份快照 → `fsync` + 原子 `rename` → 探活失败自动回滚**。
+
+---
+
+## 项目架构与刷机包文件树
+
+### 源码仓库结构（Helm v8.2.0）
 
 ```text
 Helm/
-├── rust/                         # Rust Workspace (unsafe_code = "forbid")
-│   ├── crates/
-│   │   ├── helm-proto/           # 4-byte length-prefixed JSON IPC protocol (v1) & error codes
-│   │   ├── helm-config/          # Typed helmd.toml, url-test group compat wrapper, dynamic rules, 5-snapshot Tx
-│   │   ├── helm-net/             # RulePlan IR, iptables-restore backend, gate, repair, ARP neighbors, multi-user UIDs
-│   │   ├── helm-proc/            # mihomo supervisor, -t validator, private UDS HTTP/WS client, flock, logs
-│   │   ├── helm-watch/           # Netlink/inotify debounced watcher & Wi-Fi SSID/BSSID bypass engine
-│   │   └── helmd/                # Multi-call entry (helmd daemon + helmctl CLI + APK v2/v3 cert verifier)
-│   └── scripts/build-musl.sh     # Static aarch64-unknown-linux-musl cross-build pipeline
-├── module/                       # Thin Root Module Shell (KernelSU / Magisk / APatch)
-│   ├── customize.sh              # Installer / lossless upgrader (auto-installs APK, enrolls cert, hardens perms)
-│   ├── Helm_service.sh        # Minimal boot launcher (< 800 B)
-│   ├── uninstall.sh              # Runs helmctl emergency-clean & restores tether_offload before removal
-│   ├── sepolicy.rule             # Least-privilege SELinux policy defining dedicated helmd_socket type
-│   └── build-zip.sh              # Timestamped all-in-one flashable ZIP packager (delegated by root build.sh)
-├── android/                      # Native Companion App (Kotlin + Jetpack Compose)
-│   └── app/                      # targetSdk 37 / minSdk 33 / arm64-v8a / ~2.4 MB R8 Release APK
-├── helm/                      # Clean initial default templates (block.list, config.yaml, ASN.mmdb, rules)
-└── docs/control-commands.md      # CLI operations & troubleshooting reference
+├── build.sh                      # 一体化构建脚本（ZIP + 签名 APK）
+├── module/                       # 极薄 Root 模块壳（KernelSU / Magisk / APatch）
+│   ├── customize.sh              # 安装/无损升级（装 APK、绑白名单、固权限）
+│   ├── Helm_service.sh           # 开机引导 helmd daemon --boot（< 800 B）
+│   ├── uninstall.sh              # 卸载前 emergency-clean 与恢复 tether_offload
+│   ├── module.prop / sepolicy.rule
+│   └── build-zip.sh              # 时间戳刷机包打包脚本
+├── rust/crates/                  # Rust Workspace（unsafe_code = "forbid"）
+│   ├── helm-proto/               # UDS 协议与错误码 RPC 定义
+│   ├── helm-config/              # 强类型配置、双层包壳、动态规则、5 快照事务
+│   ├── helm-net/                 # RulePlan IR、iptables-restore、邻居表与 UID
+│   ├── helm-proc/                # mihomo/meow 双核监督、-t 预检、锁与日志轮转
+│   ├── helm-watch/               # Netlink/inotify 防抖监听与 Wi-Fi 旁路策略
+│   └── helmd/                    # 守护主程序 + helmctl CLI + APK v2/v3 验签
+├── android/app/src/main/         # 原生 Compose APK（com.helm.app）
+│   └── kotlin/com/helm/app/
+│       ├── core/designsystem/    # 设计规范与组件
+│       ├── core/ipc/ & proto/    # UDS 客户端与协议映射
+│       ├── data/                 # 状态与配置数据层
+│       ├── feature/              # overview / nodes / rules / config / diagnostics
+│       └── tile/                 # 控制中心 TileService 快捷磁贴
+├── helm/                         # 默认模板骨架（block.list、config.yaml、rules）
+└── docs/control-commands.md      # helmctl 命令行运维与排障手册
+```
+
+### 一体化刷机包产物（`Helm_v8.2.0_release_*.zip` · 39 MB）
+
+```text
+Helm_v8.2.0_release.zip
+├── META-INF/                     # 刷机引导元数据
+├── Helm_service.sh               # 742 B
+├── customize.sh                  # 7.7 KB
+├── uninstall.sh                  # 1.8 KB
+├── module.prop / sepolicy.rule
+├── app/
+│   └── Helm.apk                  # 2.6 MB（签名 Release，零后台常驻）
+└── helm/
+    ├── block.list                # 断网黑名单
+    ├── bin/
+    │   ├── helmd                 # 1.5 MB（静态 musl，含 helmctl）
+    │   ├── clash                 # 61.0 MB（Mihomo ARM64 主核）
+    │   └── meow                  # 17.1 MB（Meow-RS ARM64 性能核）
+    └── clash/
+        ├── config.yaml           # 默认配置模板
+        ├── ASN.mmdb              # 9.9 MB（IP 归属数据库）
+        ├── etc/                  # dynamic_direct / dynamic_proxy / hosts / 自定义规则
+        └── rules/                # 32 个内置规则集（mrs / list）
 ```
 
 ---
 
-## Feature Highlights
+## 原生界面预览（4 大核心页面）
 
-| Area | Capabilities |
+| 页面 | 核心能力 |
 | :--- | :--- |
-| **Overview** | Master start/stop switch, instant `HELM_GATE` pause/resume, core restart, active outbound node with live latency (tap to retest), foreground-only **Huawei / Google / Cloudflare** unified-delay connectivity probes (auto-refreshes every 15s only while viewing Overview, stops immediately on background), proxy & Clash mode switchers, RSS memory, Wi-Fi & IPv6 controls |
-| **Nodes & Latency** | Expandable proxy-group cards supporting **Auto Optimal** vs. **Custom Lock** (persisted across reboots via `store-selected: true`), 6-level stability badges, deduplicated minimal-cover one-tap delay testing, timestamp-aware persistent delay cache, silent timeout handling, HyperOS-style floating capsule toasts, and provider updates |
-| **Connections & Rules** | **Active Connections**: live traffic counters, hotspot device IP+MAC identification via neighbor table, standalone unknown-source counter/filter, one-tap **Proxy ↔ Direct** rule switching (persisted to isolated `dynamic_direct.list` / `dynamic_proxy.list` with hot-reload & selective connection close) plus an audit drawer with single-item undo and one-tap reset;<br>**Per-App Routing**: blacklist / whitelist / core modes, MIUI dual-app space `999` support, HyperOS `MIUIOP(10022)` permission banner, and `HELM_BLOCK` UID isolation;<br>**Network & Rule Providers**: Wi-Fi SSID/BSSID auto-bypass, hotspot policies, rule search & provider updates |
-| **Diagnostics & Config** | Sub-second firewall inspection & self-repair, security baseline & port audit, one-tap IPC certificate whitelist enrollment, transactional editor for `config.yaml` / `helmd.toml` / `block.list` / `hosts`, zero-permission local config import (Android SAF), automatic `url-test` dual-layer wrapping for third-party subscriptions, 5-snapshot rollback, multi-channel logs, Fake-IP flush, DNS query & emergency clean |
-| **Quick Settings Tile** | System control-center `TileService` toggle with lock-screen `unlockAndRun` protection, on-demand IPC, zero background footprint |
+| **1. 总览** | 主开关启停、瞬时暂停代理/重启核心、当前出口节点与实时延迟（点击原地重测）、**Huawei / Google / Cloudflare** 三路前台动态连通性探测、代理方式（`TPROXY` / `REDIRECT` / `MIXED`）与分流模式（规则/全局/直连）快切、内存 RSS / IPv6 / Wi-Fi 开关 |
+| **2. 节点** | 可展开策略组卡片，支持「自动优选（`url-test`）」与「自定义锁定（`select` + `store-selected`）」切换、历史稳定性徽标、最小覆盖去重并发测速、持久化延迟缓存、超时静默标记与订阅刷新 |
+| **3. 规则** | **当前连接 / 应用分流 / 规则与网络** 三 Tab；热点设备 IP+MAC 识别、未知来源独立统计、单条连接一键「代理 ↔ 直连」（独立写入动态规则表，不污染自定义规则）与撤销抽屉；支持小米双开空间 `999` 与 `HELM_BLOCK` UID 断网 |
+| **4. 诊断** | 一键巡检与自愈、**Mihomo / Meow-RS 双核热切换卡片**、查 DNS / 删缓存 / 看日志快捷操作、四大核心文件原子事务编辑与本地导入（SAF）、5 快照一键回滚、安全基线审计、规则集管理与紧急恢复网络 |
 
 ---
 
-## Installation & Upgrade
+## 安装与升级
 
-1. **Flash the All-in-One Root Module**:
-   - Download the latest `Helm_v8.2.0_release_<timestamp>.zip` from [Releases](https://github.com/Xcge/Helm/releases/latest).
-   - Flash directly in **KernelSU / Magisk / APatch** Manager and reboot.
-   - The installer automatically installs/updates the bundled signed `Helm` companion APK, enrolls its rootless UDS whitelist, preserves your existing `config.yaml` / `helmd.toml` / custom rules, and hardens directory/file permissions.
-2. **Import Your Configuration**:
-   - Open **Helm** → **Diagnostics → Config Transactions & Snapshots** → select **Clash** → tap **Import Local File** (or open the subscription block editor) → run **Dry-Run** (`mihomo -t`) → tap **Save & Apply**.
-   - Third-party `url-test` region groups are automatically and idempotently wrapped into outer `select` + inner `url-test` layers upon save, enabling per-node custom lock and dynamic direct/proxy rules.
-3. **Daily Operation**:
-   - Add the **Helm** Quick Settings tile from the notification shade for instant toggling.
+1. **刷入一体化 Root 模块**：
+   - 从 [GitHub Releases](https://github.com/Xcge/Helm/releases/latest) 下载 `Helm_v8.2.0_release_<时间戳>.zip`。
+   - 在 **KernelSU / Magisk / APatch** 管理器中刷入并重启。
+   - 安装脚本会自动安装/更新内置签名 `Helm.apk`、写入免 Root UDS 证书白名单、无损保留已有配置与个人自定义规则，并固化目录权限。
+2. **导入订阅 / 配置**：
+   - 打开 **Helm** → **诊断 → 配置事务编辑与历史快照** → 选择 **Clash** → 点击 **导入本地文件**（或编辑订阅区块）→ **Dry-Run 预检** → **保存并生效**。
+3. **日常使用**：
+   - 可在系统下拉控制中心添加 **Helm** 快捷磁贴一键启停；完整命令行说明见 [docs/control-commands.md](./docs/control-commands.md)。
 
 ---
 
-## Building from Source
+## 本地从源码构建
 
-### Prerequisites
-- Rust toolchain with `aarch64-unknown-linux-musl` target and `zig` (or compatible musl cross-linker)
-- JDK 17 + Android SDK (`compileSdk 37`, `build-tools 37.0.0`) + Gradle 9.x
-
-### Build the All-in-One Release ZIP
+### 环境要求
+- Rust 工具链（`aarch64-unknown-linux-musl` + `zig` 或兼容交叉链接器）
+- JDK 17 + Android SDK（`compileSdk 37`、`build-tools 37.0.0`）+ Gradle 9.x
 
 ```bash
-# Runs cargo fmt/clippy/test, static cross-build, signed Release APK build, and packages ZIP
+# 运行 Rust fmt/clippy/test、静态交叉编译 helmd、编译签名 Release APK 并打包 ZIP
 ./build.sh --release
 
-# Or bundle a local mihomo ARM64 binary offline
+# 或注入本地 mihomo ARM64 二进制离线打包
 ./build.sh --mihomo-bin /path/to/mihomo-android-arm64 --release
+
+# 单独运行 Android 单元测试与 Lint
+cd android && gradle testDebugUnitTest lintDebug
 ```
 
-Outputs are written with timestamps to `dist/Helm_v8.2.0_release_<YYYYMMDD_HHMMSS>.zip` and `dist/Helm_8.2.0_<YYYYMMDD_HHMMSS>.apk`.
-
-### Run Android Unit Tests & Lint
-
-```bash
-cd android
-gradle testDebugUnitTest lintDebug
-```
+产物输出至 `dist/Helm_v8.2.0_release_<YYYYMMDD_HHMMSS>.zip` 与 `dist/Helm_8.2.0_<YYYYMMDD_HHMMSS>.apk`。
 
 ---
 
-## Disclaimer & License
+## 免责声明与开源许可
 
-- This project is provided strictly for educational, research, and lawful personal networking use. Users bear full responsibility for complying with applicable local laws, regulations, and service agreements.
-- Always back up your device data and configurations before modifying Root modules or network rules.
-- Licensed under the **GNU General Public License v3.0 ([LICENSE](./LICENSE))**. Credits to upstream [GitMetaio/Surfing](https://github.com/GitMetaio/Surfing) and [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo).
+- 本项目仅供网络技术学习、研究与个人合规环境测试使用，请严格遵守所在地区法律法规及服务条款，相关风险由使用者自行承担。
+- 刷入 Root 模块或修改系统网络规则前，请务必备份重要数据。
+- 基于 **GNU General Public License v3.0 ([LICENSE](./LICENSE))** 开源发布，致谢上游 [GitMetaio/Surfing](https://github.com/GitMetaio/Surfing)、[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) 与 [meow-rs](https://github.com/Xcge/Helm) 生态。
