@@ -12,7 +12,7 @@ mode: Rule
 allow-lan: true
 disable-keep-alive: true
 geodata-mode: false
-geo-auto-update: true
+geo-auto-update: false
 geo-update-interval: 24
 updatetime: &Time 86400
 geox-url:
@@ -34,8 +34,9 @@ p: &p
   interval: *Time
   health-check:
     enable: true
+    lazy: true
     url: https://www.gstatic.com/generate_204
-    interval: 300
+    interval: 600
   proxy: 订阅更新
   header: # 如遇订阅加载不出来请切换ua
       User-Agent:  # 使用注释法由上到下 默认使用第一个
@@ -55,8 +56,9 @@ A: &A
 All_Auto: &All_Auto
   type: url-test
   hidden: true
+  lazy: true
   url: https://www.gstatic.com/generate_204
-  interval: 300
+  interval: 600
   tolerance: 50
   use:
   - "1.主要地址"
