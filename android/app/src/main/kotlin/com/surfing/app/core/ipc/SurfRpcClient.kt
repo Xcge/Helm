@@ -361,7 +361,7 @@ class SurfRpcClient(
         verifyTimeoutMs: Long? = null,
         autoRollback: Boolean? = true,
     ): CoreSwitchResult {
-        val effectiveTimeoutMs = ((verifyTimeoutMs ?: 5_000L) + 15_000L).coerceAtLeast(20_000L)
+        val effectiveTimeoutMs = ((verifyTimeoutMs ?: 10_000L) + 15_000L).coerceAtLeast(25_000L)
         return callTyped(
             "core.switch",
             SurfJson.encodeToJsonElement(

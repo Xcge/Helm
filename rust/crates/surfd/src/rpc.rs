@@ -2667,57 +2667,102 @@ fn handle_core_engines_unlocked(
 }
 
 fn probe_core_health(api: &MihomoApiClient, deadline: Instant) -> Result<String, String> {
-    let mut last_err = "等待核心控制面就绪超时".to_string();
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(last_err);
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        let req_timeout = remaining
-            .min(Duration::from_millis(1500))
-            .max(Duration::from_millis(100));
-        let client = api.clone().with_timeout(req_timeout);
-
-        match client.get_version() {
-            Ok(ver_json) => {
-                let version = ver_json
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if let Some(ver) = version {
-                    match client.get_proxies() {
-                        Ok(proxies_json) => {
-                            let non_empty = proxies_json
-                                .get("proxies")
-                                .and_then(Value::as_object)
-                                .is_some_and(|m| !m.is_empty());
-                            if non_empty {
-                                match client.dns_query("www.gstatic.com", "A") {
-                                    Ok(_) => return Ok(ver),
-                                    Err(e) => {
-                                        last_err = format!("内置 DNS 探针失败：{e}");
-                                    }
-                                }
-                            } else {
-                                last_err = "GET /proxies 返回空策略组列表".to_string();
-                            }
-                        }
-                        Err(e) => {
-                            last_err = format!("GET /proxies 探针失败：{e}");
-                        }
+    // 阶段 A：等待控制面 /version 返回有效版本号
+    let version = {
+        let mut last_err = "等待核心控制面就绪超时".to_string();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(last_err);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let req_timeout = remaining
+                .min(Duration::from_millis(1000))
+                .max(Duration::from_millis(100));
+            let client = api.clone().with_timeout(req_timeout);
+            match client.get_version() {
+                Ok(ver_json) => {
+                    if let Some(ver) = ver_json
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    {
+                        break ver;
                     }
-                } else {
                     last_err = "GET /version 缺少有效 version 字段".to_string();
                 }
+                Err(e) => {
+                    last_err = format!("GET /version 探针失败：{e}");
+                }
             }
-            Err(e) => {
-                last_err = format!("GET /version 探针失败：{e}");
+            if Instant::now() >= deadline {
+                return Err(last_err);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // 阶段 B：等待策略组列表 /proxies 加载非空
+    {
+        let mut last_err = "等待 /proxies 就绪超时".to_string();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(last_err);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let req_timeout = remaining
+                .min(Duration::from_millis(1500))
+                .max(Duration::from_millis(100));
+            let client = api.clone().with_timeout(req_timeout);
+            match client.get_proxies() {
+                Ok(proxies_json) => {
+                    let non_empty = proxies_json
+                        .get("proxies")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty());
+                    if non_empty {
+                        break;
+                    }
+                    last_err = "GET /proxies 返回空策略组列表".to_string();
+                }
+                Err(e) => {
+                    last_err = format!("GET /proxies 探针失败：{e}");
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(last_err);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    // 阶段 C：内置 DNS 探针（优先国内直连友好域名，失败再兜底境外域名；单次超时放宽至 4s，避免 1.5s 提前断连取消 mihomo 解析）
+    const DNS_PROBE_DOMAINS: [&str; 2] = ["www.baidu.com", "www.gstatic.com"];
+    let mut last_err = "等待内置 DNS 探针就绪超时".to_string();
+    loop {
+        if Instant::now() >= deadline {
+            return Err(last_err);
+        }
+        for domain in DNS_PROBE_DOMAINS {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(last_err);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let req_timeout = remaining
+                .min(Duration::from_millis(4000))
+                .max(Duration::from_millis(100));
+            let client = api.clone().with_timeout(req_timeout);
+            match client.dns_query(domain, "A") {
+                Ok(_) => return Ok(version),
+                Err(e) => {
+                    last_err = format!("内置 DNS 探针失败：{e}");
+                }
             }
         }
-
         if Instant::now() >= deadline {
             return Err(last_err);
         }
@@ -2752,7 +2797,7 @@ fn handle_core_switch_unlocked(
         );
     };
     let verify_timeout =
-        Duration::from_millis(p.verify_timeout_ms.unwrap_or(5000).clamp(500, 30_000));
+        Duration::from_millis(p.verify_timeout_ms.unwrap_or(10_000).clamp(500, 30_000));
     let auto_rollback = p.auto_rollback.unwrap_or(true);
 
     // 阶段 0：鉴权与占用切换槽
@@ -4114,5 +4159,210 @@ while running:
             persisted_after_rb.contains("engine = \"mihomo\""),
             "观察期回滚必须将 engine 写回 mihomo：{persisted_after_rb}"
         );
+    }
+
+    #[test]
+    fn core_switch_meow_back_to_mihomo_tolerates_cold_dns_and_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().expect("创建临时目录应成功");
+        let box_dir = dir.path().join("box_bll");
+        let clash_dir = box_dir.join("clash");
+        let run_dir = box_dir.join("run");
+        let bin_dir = box_dir.join("bin");
+        fs::create_dir_all(&clash_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let clash_yaml = clash_dir.join("config.yaml");
+        fs::write(
+            &clash_yaml,
+            "mixed-port: 7890\ntproxy-port: 1536\nfind-process-mode: always\n",
+        )
+        .unwrap();
+
+        let reload_log = dir.path().join("reloads.log");
+        let meow_bin = bin_dir.join("meow");
+        write_mock_uds_core_script(
+            &meow_bin,
+            "--ext-ctl-unix",
+            "v0.34.1",
+            true,
+            200,
+            &reload_log,
+        );
+
+        // Mock mihomo：/dns/query 命中 www.baidu.com 时模拟 1.8s 冷启动延迟（超过旧 1.5s 截断阈值）
+        let mihomo_bin = bin_dir.join("clash");
+        let slow_mihomo_script = r#"#!/usr/bin/env python3
+import json, os, signal, socket, sys, time
+
+args = sys.argv[1:]
+if "-t" in args:
+    sys.exit(0)
+
+sock_path = ""
+i = 0
+while i < len(args):
+    if args[i] == "-ext-ctl-unix" and i + 1 < len(args):
+        sock_path = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+running = True
+
+def _stop(_sig, _frame):
+    global running
+    running = False
+    try:
+        srv.close()
+    except Exception:
+        pass
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+
+while running:
+    try:
+        conn, _ = srv.accept()
+    except OSError:
+        break
+    try:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            conn.close()
+            continue
+        first = data.decode("utf-8", "replace").splitlines()[0]
+        parts = first.split()
+        method = parts[0] if len(parts) > 0 else "GET"
+        req_path = parts[1] if len(parts) > 1 else "/"
+
+        status = "200 OK"
+        body = "{}"
+        if method == "GET" and req_path == "/version":
+            body = json.dumps({"meta": True, "version": "v1.19.34"})
+        elif method == "GET" and req_path == "/proxies":
+            body = json.dumps({"proxies": {"GLOBAL": {"name": "GLOBAL", "type": "Selector"}}})
+        elif method == "GET" and req_path.startswith("/dns/query"):
+            if "www.baidu.com" in req_path:
+                time.sleep(1.8)
+                body = json.dumps({"Status": 0, "Answer": [{"data": "110.242.68.66"}]})
+            else:
+                status = "500 Internal Server Error"
+                body = json.dumps({"message": "unexpected probe target"})
+        elif method == "DELETE" and req_path == "/connections":
+            status = "204 No Content"
+            body = ""
+        body_bytes = body.encode("utf-8")
+        resp = f"HTTP/1.1 {status}\r\nContent-Length: {len(body_bytes)}\r\nConnection: close\r\n\r\n".encode("utf-8") + body_bytes
+        conn.sendall(resp)
+    finally:
+        conn.close()
+"#;
+        fs::write(&mihomo_bin, slow_mihomo_script).unwrap();
+        let mut perms = fs::metadata(&mihomo_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mihomo_bin, perms).unwrap();
+
+        let surfd_toml_path = box_dir.join("surfd.toml");
+        let mut cfg = SurfdConfig::default();
+        cfg.core.engine = CoreEngine::Meow;
+        cfg.paths.box_path = box_dir.to_string_lossy().into_owned();
+        cfg.paths.bin_path = mihomo_bin.to_string_lossy().into_owned();
+        cfg.paths.run_path = run_dir.to_string_lossy().into_owned();
+        cfg.paths.pid_file = run_dir.join("clash.pid").to_string_lossy().into_owned();
+        cfg.core.meow_bin_path = meow_bin.to_string_lossy().into_owned();
+        cfg.ipc.mihomo_controller_unix = run_dir.join("mihomo.sock").to_string_lossy().into_owned();
+        fs::write(&surfd_toml_path, cfg.to_toml_string().unwrap()).unwrap();
+
+        let mut daemon_state = DaemonState::new(cfg, surfd_toml_path.clone());
+        daemon_state.core = daemon_state
+            .core
+            .with_port_check(false)
+            .with_startup_timeout(Duration::from_secs(3));
+        let _meow_pid = daemon_state.core.start().expect("启动模拟 meow 应成功");
+        daemon_state.desired_running = true;
+
+        let state = Arc::new(Mutex::new(daemon_state));
+        let peer = PeerIdentity::local_root();
+
+        // 1) 从 meow 切回 mihomo（不传 verify_timeout_ms，使用默认 10s，容忍 1.8s 冷启动 DNS）
+        let (resp, _) = dispatch_request_unlocked_aware(
+            &state,
+            &peer,
+            Request::new(1, "core.switch", Some(json!({ "target_engine": "mihomo" }))),
+        );
+        assert!(
+            resp.error.is_none(),
+            "切回 mihomo 不应报错：{:?}",
+            resp.error
+        );
+        let sw: CoreSwitchResult = serde_json::from_value(resp.result.unwrap()).unwrap();
+        assert!(!sw.rolled_back, "冷启动 1.8s DNS 不应触发回滚：{sw:?}");
+        assert_eq!(sw.active_engine, "mihomo");
+        assert_eq!(sw.previous_engine, "meow");
+
+        let persisted = fs::read_to_string(&surfd_toml_path).unwrap();
+        assert!(
+            persisted.contains("engine = \"mihomo\""),
+            "切回 mihomo 后必须持久化至 surfd.toml：{persisted}"
+        );
+        let _ = state.lock().unwrap().core.stop();
+
+        // 2) 验证当 www.baidu.com 失败时，probe_core_health 能自动兜底 www.gstatic.com 通过
+        let fb_sock = dir.path().join("fallback_dns.sock");
+        let listener = UnixListener::bind(&fb_sock).expect("绑定兜底测试 UDS 应成功");
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.contains("GET /version ") {
+                    ("200 OK", r#"{"meta":true,"version":"v1.19.34"}"#)
+                } else if first.contains("GET /proxies ") {
+                    (
+                        "200 OK",
+                        r#"{"proxies":{"GLOBAL":{"name":"GLOBAL","type":"Selector"}}}"#,
+                    )
+                } else if first.contains("www.baidu.com") {
+                    ("500 Internal Server Error", r#"{"message":"cn dns fail"}"#)
+                } else if first.contains("www.gstatic.com") {
+                    (
+                        "200 OK",
+                        r#"{"Status":0,"Answer":[{"data":"142.250.0.1"}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let api = MihomoApiClient::new(surf_proc::MihomoEndpoint::UnixSocket(fb_sock));
+        let ver = probe_core_health(&api, Instant::now() + Duration::from_secs(3))
+            .expect("首选域名失败时应自动兜底 www.gstatic.com 并通过");
+        assert_eq!(ver, "v1.19.34");
+        srv.join().unwrap();
     }
 }

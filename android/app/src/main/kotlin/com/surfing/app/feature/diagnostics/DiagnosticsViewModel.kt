@@ -357,7 +357,7 @@ class DiagnosticsViewModel(
             try {
                 val res = diagRepo.switchCore(
                     targetEngine = targetEngine,
-                    verifyTimeoutMs = 5_000L,
+                    verifyTimeoutMs = 10_000L,
                     autoRollback = true,
                 )
                 if (res.rolledBack) {
