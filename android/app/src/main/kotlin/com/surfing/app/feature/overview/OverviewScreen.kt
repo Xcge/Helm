@@ -194,7 +194,7 @@ fun OverviewScreen(
         }
 
         // 4. 分流模式
-        HyperSectionHeader(title = "分流模式（mihomo）")
+        HyperSectionHeader(title = "分流模式（${state.coreEngineLabel}）")
         HyperCard(contentPaddingDp = 12) {
             HyperSegmentedControl(
                 options = listOf(
@@ -216,10 +216,12 @@ fun OverviewScreen(
             val rssText = state.status?.coreRssKb?.let { kb ->
                 String.format(Locale.US, "%.1f MB", kb / 1024.0)
             } ?: "--"
-            val pidSub = state.status?.corePid?.let { "PID $it · UDS 就绪" } ?: "核心未启动"
+            val pidSub = state.status?.corePid?.let { pid ->
+                state.coreVersion?.let { v -> "PID $pid · $v" } ?: "PID $pid · UDS 就绪"
+            } ?: "核心未启动"
             MetricCard(
                 modifier = Modifier.weight(1f),
-                label = "mihomo 内存 (RSS)",
+                label = "${state.coreEngineLabel} 内存 (RSS)",
                 value = rssText,
                 sub = pidSub,
             )
@@ -335,7 +337,37 @@ private fun HeroStatusCard(
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             color = contentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (state.status != null) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(
+                                        if (isRunning) {
+                                            Color.White.copy(alpha = 0.22f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant
+                                        },
+                                    )
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = state.coreEngineLabel,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isRunning) {
+                                        Color.White
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(

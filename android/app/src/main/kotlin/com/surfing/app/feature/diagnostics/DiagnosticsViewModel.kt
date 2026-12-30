@@ -5,11 +5,15 @@ import androidx.lifecycle.viewModelScope
 import com.surfing.app.core.ipc.ConnectionState
 import com.surfing.app.core.ipc.runSuspendCatching
 import com.surfing.app.core.proto.ConfigAuditResult
+import com.surfing.app.core.proto.CoreEngineInfo
+import com.surfing.app.core.proto.CoreEnginesResult
+import com.surfing.app.core.proto.DaemonCaps
 import com.surfing.app.core.proto.DaemonEventPayload
 import com.surfing.app.core.proto.FirewallCheckResult
 import com.surfing.app.core.proto.FirewallRepairResult
 import com.surfing.app.core.proto.LogChannel
 import com.surfing.app.core.proto.LogTailChannel
+import com.surfing.app.core.proto.formatCoreEngineLabel
 import com.surfing.app.data.DiagnosticsRepository
 import com.surfing.app.data.StatusRepository
 import kotlinx.coroutines.Job
@@ -51,7 +55,28 @@ data class DiagnosticsUiState(
     val dnsResult: String? = null,
     val showEmergencyDialog: Boolean = false,
     val busyAction: String? = null,
+    val coreEngines: CoreEnginesResult? = null,
+    val isLoadingEngines: Boolean = false,
+    val isSwitchingCore: Boolean = false,
+    val pendingSwitchTarget: String? = null,
+    val lastCoreRollbackReason: String? = null,
+    val coreSwitchSupported: Boolean = false,
 ) {
+    val activeEngine: String
+        get() = coreEngines?.activeEngine ?: "mihomo"
+
+    val activeEngineLabel: String
+        get() = formatCoreEngineLabel(activeEngine)
+
+    val mihomoEngineInfo: CoreEngineInfo?
+        get() = coreEngines?.engines?.firstOrNull { it.engine.equals("mihomo", ignoreCase = true) }
+
+    val meowEngineInfo: CoreEngineInfo?
+        get() = coreEngines?.engines?.firstOrNull { it.engine.equals("meow", ignoreCase = true) }
+
+    val isMeowAvailable: Boolean
+        get() = meowEngineInfo?.available == true
+
     val displayedLogLines: List<String>
         get() = when (selectedLogTab) {
             LogViewTab.LIVE_ALL -> liveLogs.map { it.rendered }
@@ -80,31 +105,52 @@ class DiagnosticsViewModel(
     private val pendingLiveLogs = ArrayDeque<LiveLogLine>()
     private var logFlushJob: Job? = null
     private var tailLoadJob: Job? = null
+    private var enginesLoadJob: Job? = null
 
     init {
         viewModelScope.launch {
             statusRepo.connectionState.collect { conn ->
-                val offline = (conn as? ConnectionState.Connected)?.isOfflineFallback == true
-                _uiState.update { it.copy(isOfflineFallback = offline) }
+                val connected = conn as? ConnectionState.Connected
+                val offline = connected?.isOfflineFallback == true
+                val supported = connected?.hasCap(DaemonCaps.CORE_SWITCH) == true
+                _uiState.update {
+                    it.copy(
+                        isOfflineFallback = offline,
+                        coreSwitchSupported = supported,
+                    )
+                }
+                if (supported && !offline) {
+                    refreshCoreEngines(silent = true)
+                }
             }
         }
         viewModelScope.launch {
             diagRepo.events.collect { event ->
-                val payload = event.parsePayload()
-                if (payload is DaemonEventPayload.LogLine) {
-                    val entry = LiveLogLine(
-                        id = nextLogId.getAndIncrement(),
-                        channel = payload.channel,
-                        level = payload.level,
-                        line = payload.line,
-                    )
-                    synchronized(pendingLiveLogsLock) {
-                        pendingLiveLogs.addFirst(entry)
-                        while (pendingLiveLogs.size > 200) {
-                            pendingLiveLogs.removeLast()
+                when (val payload = event.parsePayload()) {
+                    is DaemonEventPayload.LogLine -> {
+                        val entry = LiveLogLine(
+                            id = nextLogId.getAndIncrement(),
+                            channel = payload.channel,
+                            level = payload.level,
+                            line = payload.line,
+                        )
+                        synchronized(pendingLiveLogsLock) {
+                            pendingLiveLogs.addFirst(entry)
+                            while (pendingLiveLogs.size > 200) {
+                                pendingLiveLogs.removeLast()
+                            }
                         }
+                        scheduleLiveLogFlush()
                     }
-                    scheduleLiveLogFlush()
+                    is DaemonEventPayload.CoreRolledBack -> {
+                        val fromLabel = formatCoreEngineLabel(payload.from)
+                        val toLabel = formatCoreEngineLabel(payload.to)
+                        val summary = "$fromLabel 已自动回滚至 $toLabel：${payload.reason}"
+                        _uiState.update { it.copy(lastCoreRollbackReason = summary) }
+                        _messages.trySend(summary)
+                        refreshCoreEnginesIfSupported()
+                    }
+                    else -> Unit
                 }
             }
         }
@@ -238,6 +284,103 @@ class DiagnosticsViewModel(
                     "清理后仍有残留项：${issues.joinToString(", ")}"
                 },
             )
+        }
+    }
+
+    fun refreshCoreEnginesIfSupported() {
+        val conn = statusRepo.connectionState.value as? ConnectionState.Connected
+        val supported = conn?.hasCap(DaemonCaps.CORE_SWITCH) == true || _uiState.value.coreSwitchSupported
+        if (!supported || conn?.isOfflineFallback == true) return
+        refreshCoreEngines(silent = true)
+    }
+
+    fun refreshCoreEngines(silent: Boolean = false) {
+        enginesLoadJob?.cancel()
+        enginesLoadJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingEngines = true) }
+            runSuspendCatching { diagRepo.getCoreEngines() }
+                .onSuccess { res ->
+                    _uiState.update {
+                        it.copy(
+                            coreEngines = res,
+                            isLoadingEngines = false,
+                            coreSwitchSupported = true,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isLoadingEngines = false) }
+                    if (!silent) {
+                        _messages.trySend(err.message ?: "读取可用代理内核失败")
+                    }
+                }
+        }
+    }
+
+    fun requestSwitchCore(targetEngine: String) {
+        val st = _uiState.value
+        val normalized = targetEngine.trim().lowercase()
+        if (st.busyAction != null || st.isSwitchingCore) return
+        if (normalized == st.activeEngine.lowercase()) return
+        if (normalized == "meow" && !st.isMeowAvailable) {
+            _messages.trySend("未检测到 meow 内核二进制，无法切换")
+            return
+        }
+        if (normalized == "meow") {
+            _uiState.update { it.copy(pendingSwitchTarget = "meow") }
+        } else {
+            executeSwitchCore(normalized)
+        }
+    }
+
+    fun dismissSwitchCoreDialog() {
+        _uiState.update { it.copy(pendingSwitchTarget = null) }
+    }
+
+    fun confirmSwitchCore() {
+        val target = _uiState.value.pendingSwitchTarget ?: return
+        _uiState.update { it.copy(pendingSwitchTarget = null) }
+        executeSwitchCore(target)
+    }
+
+    private fun executeSwitchCore(targetEngine: String) {
+        if (_uiState.value.busyAction != null || _uiState.value.isSwitchingCore) return
+        val targetLabel = formatCoreEngineLabel(targetEngine)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isSwitchingCore = true,
+                    busyAction = "正在切换至 $targetLabel...",
+                    lastCoreRollbackReason = null,
+                )
+            }
+            try {
+                val res = diagRepo.switchCore(
+                    targetEngine = targetEngine,
+                    verifyTimeoutMs = 5_000L,
+                    autoRollback = true,
+                )
+                if (res.rolledBack) {
+                    val activeLabel = formatCoreEngineLabel(res.activeEngine)
+                    val reason = res.reason ?: "新内核探活失败，已自动回滚"
+                    _uiState.update { it.copy(lastCoreRollbackReason = reason) }
+                    _messages.trySend("切换失败并已自动回滚至 $activeLabel：$reason")
+                } else {
+                    val activeLabel = formatCoreEngineLabel(res.activeEngine)
+                    _messages.trySend("已热切换至 $activeLabel（耗时 ${res.elapsedMs}ms，PID ${res.corePid}）")
+                }
+            } catch (err: Throwable) {
+                val msg = err.message ?: "切换内核失败"
+                _uiState.update { it.copy(lastCoreRollbackReason = msg) }
+                _messages.trySend(msg)
+            } finally {
+                _uiState.update { it.copy(isSwitchingCore = false, busyAction = null) }
+                refreshCoreEnginesIfSupported()
+                val curTab = _uiState.value.selectedLogTab
+                if (curTab == LogViewTab.MIHOMO || curTab == LogViewTab.MIHOMO_ERROR) {
+                    refreshLogs()
+                }
+            }
         }
     }
 

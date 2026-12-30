@@ -14,6 +14,9 @@ import com.surfing.app.core.proto.ConfigSubSetParams
 import com.surfing.app.core.proto.ConfigTarget
 import com.surfing.app.core.proto.ConfigTxApplyParams
 import com.surfing.app.core.proto.ConfigTxApplyResult
+import com.surfing.app.core.proto.CoreEnginesResult
+import com.surfing.app.core.proto.CoreSwitchParams
+import com.surfing.app.core.proto.CoreSwitchResult
 import com.surfing.app.core.proto.DaemonCaps
 import com.surfing.app.core.proto.DaemonEvent
 import com.surfing.app.core.proto.DynamicRuleApplyParams
@@ -350,6 +353,30 @@ class SurfRpcClient(
     suspend fun getStatus(): StatusSnapshot =
         callTyped("status.get", null, StatusSnapshot.serializer())
 
+    suspend fun getCoreEngines(): CoreEnginesResult =
+        callTyped("core.engines", null, CoreEnginesResult.serializer())
+
+    suspend fun switchCore(
+        targetEngine: String,
+        verifyTimeoutMs: Long? = null,
+        autoRollback: Boolean? = true,
+    ): CoreSwitchResult {
+        val effectiveTimeoutMs = ((verifyTimeoutMs ?: 5_000L) + 15_000L).coerceAtLeast(20_000L)
+        return callTyped(
+            "core.switch",
+            SurfJson.encodeToJsonElement(
+                CoreSwitchParams.serializer(),
+                CoreSwitchParams(
+                    targetEngine = targetEngine,
+                    verifyTimeoutMs = verifyTimeoutMs,
+                    autoRollback = autoRollback,
+                ),
+            ),
+            CoreSwitchResult.serializer(),
+            timeoutMs = effectiveTimeoutMs,
+        )
+    }
+
     suspend fun getWifiStatus(): WifiStatusResult =
         callTyped("network.wifi_status", null, WifiStatusResult.serializer())
 
@@ -597,6 +624,7 @@ class SurfRpcClient(
                 DaemonCaps.DYNAMIC_RULES,
                 DaemonCaps.GROUP_COMPAT,
                 DaemonCaps.UID_SYSTEM_FLAG,
+                DaemonCaps.CORE_SWITCH,
             ),
         )
         val resp = sendRawCall(

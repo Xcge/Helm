@@ -218,6 +218,7 @@ private fun SurfingMainShell(
                     when (tab) {
                         MainTab.OVERVIEW -> overviewVm.refresh()
                         MainTab.NODES -> nodesVm.refresh()
+                        MainTab.DIAG -> diagVm.refreshCoreEnginesIfSupported()
                         else -> Unit
                     }
                 },
@@ -340,6 +341,10 @@ private fun SurfingMainShell(
                         onRefreshIpcWhitelist = configVm::refreshIpcWhitelist,
                         onEnrollIpcWhitelist = configVm::enrollIpcWhitelist,
                         onNotifyConfigMessage = configVm::postMessage,
+                        onRefreshCoreEngines = diagVm::refreshCoreEngines,
+                        onRequestSwitchCore = diagVm::requestSwitchCore,
+                        onDismissSwitchCoreDialog = diagVm::dismissSwitchCoreDialog,
+                        onConfirmSwitchCore = diagVm::confirmSwitchCore,
                     )
                 }
             }

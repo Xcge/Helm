@@ -5,6 +5,7 @@ import com.surfing.app.core.ipc.MihomoGateway
 import com.surfing.app.core.ipc.SurfRpcClient
 import com.surfing.app.core.ipc.TransportMode
 import com.surfing.app.core.proto.CoreState
+import com.surfing.app.core.proto.CoreSwitchParams
 import com.surfing.app.core.proto.FirewallPhase
 import com.surfing.app.core.proto.GateState
 import com.surfing.app.core.proto.MihomoProxyHttpParams
@@ -169,6 +170,86 @@ class FeatureViewModelsTest {
         diagVm.selectLogTab(LogViewTab.MIHOMO_ERROR)
         waitUntil { diagVm.uiState.value.tailedLogs.isNotEmpty() }
         assertEquals(listOf("err line 2", "err line 1"), diagVm.uiState.value.tailedLogs)
+
+        client.disconnect()
+    }
+
+    @Test
+    fun diagnosticsViewModelHandlesCoreEnginesSwitchAndRollback() = runBlocking {
+        val activeEngine = AtomicReference("mihomo")
+        val failNextSwitch = AtomicReference(false)
+        val eventSender = AtomicReference<((String) -> Unit)?>(null)
+
+        val server = FakePipeServer(TransportMode.UDS_DIRECT) { req, send ->
+            eventSender.set(send)
+            when (req.method) {
+                "hello" -> send(
+                    """{"v":1,"id":${req.id},"result":{"proto_ver":1,"daemon_ver":"8.1.0","caps":["tx_config","mihomo_proxy","events_stream","firewall_gate","core_switch"]}}""",
+                )
+                "events.subscribe" -> send("""{"v":1,"id":${req.id},"result":{"subscribed":true}}""")
+                "core.engines" -> {
+                    val cur = activeEngine.get()
+                    send(
+                        """{"v":1,"id":${req.id},"result":{"active_engine":"$cur","switch_state":"idle","engines":[{"engine":"mihomo","bin_path":"/data/adb/box_bll/bin/clash","available":true,"active":${cur == "mihomo"},"size_bytes":63000000,"version":"Meta"},{"engine":"meow","bin_path":"/data/adb/box_bll/bin/meow","available":true,"active":${cur == "meow"},"size_bytes":17000000,"version":"v0.34.1"}]}}""",
+                    )
+                }
+                "core.switch" -> {
+                    val p = SurfJson.decodeFromJsonElement(CoreSwitchParams.serializer(), req.params!!)
+                    val prev = activeEngine.get()
+                    if (failNextSwitch.get()) {
+                        send(
+                            """{"v":1,"id":${req.id},"result":{"active_engine":"$prev","previous_engine":"$prev","core_pid":1001,"elapsed_ms":650,"rolled_back":true,"reason":"内置 DNS 探针超时"}}""",
+                        )
+                    } else {
+                        activeEngine.set(p.targetEngine)
+                        send(
+                            """{"v":1,"id":${req.id},"result":{"active_engine":"${p.targetEngine}","previous_engine":"$prev","core_pid":2002,"elapsed_ms":380,"rolled_back":false}}""",
+                        )
+                    }
+                }
+            }
+        }
+
+        val client = SurfRpcClient(
+            primaryFactory = { server.openConnection() },
+            fallbackFactory = null,
+            ioDispatcher = Dispatchers.IO,
+        )
+        val gateway = MihomoGateway(client)
+        val statusRepo = StatusRepository(client)
+        val diagRepo = DiagnosticsRepository(client, gateway)
+
+        statusRepo.connectAndSubscribe()
+        val diagVm = DiagnosticsViewModel(statusRepo, diagRepo)
+        waitUntil { diagVm.uiState.value.coreEngines != null }
+        assertTrue(diagVm.uiState.value.coreSwitchSupported)
+        assertTrue(diagVm.uiState.value.isMeowAvailable)
+        assertEquals("mihomo", diagVm.uiState.value.activeEngine)
+
+        // 切至 meow 应先进入确认弹窗态，确认后切换成功
+        diagVm.requestSwitchCore("meow")
+        assertEquals("meow", diagVm.uiState.value.pendingSwitchTarget)
+        diagVm.confirmSwitchCore()
+        waitUntil { diagVm.uiState.value.activeEngine == "meow" && !diagVm.uiState.value.isSwitchingCore }
+        assertEquals("meow-rs", diagVm.uiState.value.activeEngineLabel)
+
+        // 切回 mihomo 无需二次确认，直接执行
+        diagVm.requestSwitchCore("mihomo")
+        assertEquals(null, diagVm.uiState.value.pendingSwitchTarget)
+        waitUntil { diagVm.uiState.value.activeEngine == "mihomo" && !diagVm.uiState.value.isSwitchingCore }
+
+        // 切换失败自动回滚应保留 mihomo 并记录回滚原因
+        failNextSwitch.set(true)
+        diagVm.requestSwitchCore("meow")
+        diagVm.confirmSwitchCore()
+        waitUntil { diagVm.uiState.value.lastCoreRollbackReason == "内置 DNS 探针超时" && !diagVm.uiState.value.isSwitchingCore }
+        assertEquals("mihomo", diagVm.uiState.value.activeEngine)
+
+        // 服务端异步推送 core.rolled_back 事件应更新回滚原因
+        eventSender.get()?.invoke(
+            """{"v":1,"event":"core.rolled_back","ts_ms":1735473600123,"payload":{"kind":"core_rolled_back","from":"meow","to":"mihomo","reason":"观察期崩溃 2 次"}}""",
+        )
+        waitUntil { diagVm.uiState.value.lastCoreRollbackReason?.contains("观察期崩溃 2 次") == true }
 
         client.disconnect()
     }

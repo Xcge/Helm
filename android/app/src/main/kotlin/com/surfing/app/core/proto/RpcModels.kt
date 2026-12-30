@@ -29,6 +29,7 @@ object DaemonCaps {
     const val DYNAMIC_RULES = "dynamic_rules"
     const val GROUP_COMPAT = "group_compat"
     const val UID_SYSTEM_FLAG = "uid_system_flag"
+    const val CORE_SWITCH = "core_switch"
 }
 
 @Serializable
@@ -89,6 +90,10 @@ data class DaemonEvent(
                 )
                 "mihomo_stream" -> SurfJson.decodeFromJsonElement(
                     DaemonEventPayload.MihomoStream.serializer(),
+                    payload,
+                )
+                "core_rolled_back" -> SurfJson.decodeFromJsonElement(
+                    DaemonEventPayload.CoreRolledBack.serializer(),
                     payload,
                 )
                 else -> DaemonEventPayload.Unknown(kind, payload)
@@ -171,6 +176,45 @@ data class StatusSnapshot(
     @SerialName("wifi_bypassed") val wifiBypassed: Boolean,
     @SerialName("manual_mode") val manualMode: Boolean,
     @SerialName("module_disabled") val moduleDisabled: Boolean,
+    @SerialName("core_engine") val coreEngine: String = "mihomo",
+    @SerialName("core_version") val coreVersion: String? = null,
+    @SerialName("available_engines") val availableEngines: List<String> = emptyList(),
+    @SerialName("core_switch_state") val coreSwitchState: String = "idle",
+)
+
+@Serializable
+data class CoreSwitchParams(
+    @SerialName("target_engine") val targetEngine: String,
+    @SerialName("verify_timeout_ms") val verifyTimeoutMs: Long? = null,
+    @SerialName("auto_rollback") val autoRollback: Boolean? = null,
+)
+
+@Serializable
+data class CoreSwitchResult(
+    @SerialName("active_engine") val activeEngine: String,
+    @SerialName("previous_engine") val previousEngine: String,
+    @SerialName("core_pid") val corePid: Int,
+    @SerialName("elapsed_ms") val elapsedMs: Long,
+    @SerialName("rolled_back") val rolledBack: Boolean = false,
+    val reason: String? = null,
+)
+
+@Serializable
+data class CoreEngineInfo(
+    val engine: String,
+    @SerialName("bin_path") val binPath: String,
+    val available: Boolean,
+    val active: Boolean,
+    val sha256: String? = null,
+    @SerialName("size_bytes") val sizeBytes: Long? = null,
+    val version: String? = null,
+)
+
+@Serializable
+data class CoreEnginesResult(
+    @SerialName("active_engine") val activeEngine: String,
+    @SerialName("switch_state") val switchState: String = "idle",
+    val engines: List<CoreEngineInfo> = emptyList(),
 )
 
 @Serializable
@@ -529,8 +573,21 @@ sealed interface DaemonEventPayload {
         val payload: String,
     ) : DaemonEventPayload
 
+    @Serializable
+    data class CoreRolledBack(
+        val from: String,
+        val to: String,
+        val reason: String,
+    ) : DaemonEventPayload
+
     data class Unknown(
         val kind: String,
         val raw: JsonObject,
     ) : DaemonEventPayload
+}
+
+/** 将底层内核引擎标识格式化为 UI 展示名（`meow` -> `meow-rs`，其余默认 `mihomo`）。 */
+fun formatCoreEngineLabel(engine: String?): String = when (engine?.trim()?.lowercase()) {
+    "meow", "meow-rs" -> "meow-rs"
+    else -> "mihomo"
 }

@@ -10,6 +10,7 @@ import com.surfing.app.core.proto.FirewallPhase
 import com.surfing.app.core.proto.GateState
 import com.surfing.app.core.proto.StatusSnapshot
 import com.surfing.app.core.proto.WifiStatusResult
+import com.surfing.app.core.proto.formatCoreEngineLabel
 import com.surfing.app.data.ConnectivityProbeItem
 import com.surfing.app.data.ConnectivityProbeRepository
 import com.surfing.app.data.ConnectivityProbeTarget
@@ -57,6 +58,12 @@ data class OverviewUiState(
 
     val isOfflineFallback: Boolean
         get() = (connectionState as? ConnectionState.Connected)?.isOfflineFallback == true
+
+    val coreEngineLabel: String
+        get() = formatCoreEngineLabel(status?.coreEngine)
+
+    val coreVersion: String?
+        get() = status?.coreVersion?.takeIf { it.isNotBlank() }
 }
 
 class OverviewViewModel(
@@ -148,6 +155,12 @@ class OverviewViewModel(
                         runSuspendCatching { statusRepo.fetchWifiStatus() }.onSuccess { w ->
                             _uiState.update { it.copy(wifi = w) }
                         }
+                    }
+                    is DaemonEventPayload.CoreRolledBack -> {
+                        val fromLabel = formatCoreEngineLabel(payload.from)
+                        val toLabel = formatCoreEngineLabel(payload.to)
+                        _messages.trySend("内核 $fromLabel 异常，已自动回滚至 $toLabel：${payload.reason}")
+                        refresh()
                     }
                     else -> Unit
                 }
@@ -254,7 +267,7 @@ class OverviewViewModel(
     }
 
     fun restartCore() {
-        runAction("正在重启 mihomo 核心...") {
+        runAction("正在重启 ${_uiState.value.coreEngineLabel} 核心...") {
             val next = statusRepo.restartCore()
             _uiState.update { it.copy(status = next) }
             _messages.trySend("核心重启成功（PID ${next.corePid ?: "-"}）")

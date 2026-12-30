@@ -40,12 +40,16 @@ import com.surfing.app.core.designsystem.HyperCard
 import com.surfing.app.core.designsystem.HyperConfirmDialog
 import com.surfing.app.core.designsystem.HyperOsTokens
 import com.surfing.app.core.designsystem.HyperSectionHeader
+import com.surfing.app.core.designsystem.HyperSegmentedControl
 import com.surfing.app.core.designsystem.OfflineFallbackBanner
 import com.surfing.app.core.proto.ConfigSnapshotInfo
 import com.surfing.app.core.proto.ConfigTarget
+import com.surfing.app.core.proto.CoreEngineInfo
+import com.surfing.app.core.proto.formatCoreEngineLabel
 import com.surfing.app.feature.config.ConfigManagementSection
 import com.surfing.app.feature.config.ConfigUiState
 import com.surfing.app.feature.config.IpcWhitelistCard
+import java.util.Locale
 
 @Composable
 fun DiagnosticsScreen(
@@ -79,8 +83,12 @@ fun DiagnosticsScreen(
     onRefreshIpcWhitelist: () -> Unit,
     onEnrollIpcWhitelist: () -> Unit,
     onNotifyConfigMessage: (String) -> Unit,
+    onRefreshCoreEngines: () -> Unit = {},
+    onRequestSwitchCore: (String) -> Unit = {},
+    onDismissSwitchCoreDialog: () -> Unit = {},
+    onConfirmSwitchCore: () -> Unit = {},
 ) {
-    val busy = state.busyAction != null
+    val busy = state.busyAction != null || state.isSwitchingCore
 
     Column(
         modifier = Modifier
@@ -183,7 +191,15 @@ fun DiagnosticsScreen(
             }
         }
 
-        // 2. IPC 安全白名单（免 Root UDS 鉴权闭环）
+        // 2. 实验性代理内核切换（Mihomo ↔ Meow-RS）
+        CoreEngineSwitchCard(
+            state = state,
+            busy = busy,
+            onRefresh = onRefreshCoreEngines,
+            onSelectEngine = onRequestSwitchCore,
+        )
+
+        // 3. IPC 安全白名单（免 Root UDS 鉴权闭环）
         IpcWhitelistCard(
             status = configState.ipcWhitelist,
             isBusy = configState.isWhitelistBusy || configState.isBusy,
@@ -283,8 +299,12 @@ fun DiagnosticsScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             for (tab in LogViewTab.entries) {
+                val tabLabel = when (tab) {
+                    LogViewTab.MIHOMO -> state.activeEngineLabel
+                    else -> tab.label
+                }
                 HyperBadge(
-                    text = tab.label,
+                    text = tabLabel,
                     tone = if (tab == state.selectedLogTab) BadgeTone.BLUE else BadgeTone.GRAY,
                     onClick = { onSelectLogTab(tab) },
                 )
@@ -302,7 +322,7 @@ fun DiagnosticsScreen(
             val lines = state.displayedLogLines
             if (lines.isEmpty()) {
                 Text(
-                    text = "暂无日志记录（可切换「surfd / mihomo / 报错日志」读取磁盘历史日志）",
+                    text = "暂无日志记录（可切换「surfd / ${state.activeEngineLabel} / 报错日志」读取磁盘历史日志）",
                     color = Color(0xFF94A3B8),
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
@@ -367,4 +387,134 @@ fun DiagnosticsScreen(
             onDismiss = onDismissEmergencyDialog,
         )
     }
+
+    state.pendingSwitchTarget?.let { target ->
+        val targetLabel = formatCoreEngineLabel(target)
+        HyperConfirmDialog(
+            title = "切换至 $targetLabel（实验性）？",
+            message = "将先执行离线配置预检（失败零断流），通过后保持防火墙接管热切换内核，并在 60 秒观察期内异常自动回滚至 mihomo。个人 config.yaml 不会被修改。",
+            confirmText = "确认切换",
+            isDanger = false,
+            onConfirm = onConfirmSwitchCore,
+            onDismiss = onDismissSwitchCoreDialog,
+        )
+    }
+}
+
+@Composable
+private fun CoreEngineSwitchCard(
+    state: DiagnosticsUiState,
+    busy: Boolean,
+    onRefresh: () -> Unit,
+    onSelectEngine: (String) -> Unit,
+) {
+    HyperCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(
+                    text = "代理内核切换（实验性）",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Mihomo 主核 ↔ Meow-RS 备选内核，失败自动回滚",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            val (badgeText, badgeTone) = when {
+                state.isSwitchingCore -> "切换中..." to BadgeTone.BLUE
+                state.activeEngine.equals("meow", ignoreCase = true) -> "meow-rs" to BadgeTone.GREEN
+                else -> "mihomo" to BadgeTone.BLUE
+            }
+            HyperBadge(
+                text = badgeText,
+                tone = badgeTone,
+                onClick = if (!busy && state.coreSwitchSupported) onRefresh else null,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (!state.coreSwitchSupported) {
+            Text(
+                text = "当前守护进程未开启双核切换能力（默认使用 mihomo，请升级模块）。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            val mihomoSummary = formatEngineSummary("mihomo", state.mihomoEngineInfo)
+            val meowSummary = formatEngineSummary("meow-rs", state.meowEngineInfo)
+            Text(
+                text = "$mihomoSummary\n$meowSummary",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            HyperSegmentedControl(
+                options = listOf(
+                    "mihomo" to "mihomo (主核)",
+                    "meow" to if (state.isMeowAvailable) "meow-rs (实验)" else "meow-rs (未安装)",
+                ),
+                selected = state.activeEngine.lowercase(),
+                onSelect = onSelectEngine,
+                enabled = !busy && state.isMeowAvailable,
+            )
+
+            if (!state.isMeowAvailable && !state.isLoadingEngines) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "未检测到 /data/adb/box_bll/bin/meow，请刷入含 meow 的双核包后体验。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (state.isSwitchingCore) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "正在执行离线预检并热切换（防火墙保持接管不断链）...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+
+            state.lastCoreRollbackReason?.let { reason ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(HyperOsTokens.Warning.copy(alpha = 0.14f))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = "自动回滚记录：$reason",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = HyperOsTokens.Warning,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun formatEngineSummary(label: String, info: CoreEngineInfo?): String {
+    if (info == null) return "$label：状态待刷新"
+    if (!info.available) return "$label：未安装"
+    val sizeText = info.sizeBytes?.let { bytes ->
+        String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+    val verText = info.version?.takeIf { it.isNotBlank() }
+    val extras = listOfNotNull(verText, sizeText).joinToString(" · ")
+    val activeTag = if (info.active) "运行中" else "就绪"
+    return if (extras.isNotEmpty()) "$label：$activeTag（$extras）" else "$label：$activeTag"
 }

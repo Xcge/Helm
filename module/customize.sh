@@ -51,6 +51,7 @@ if [ ! -d "${BOX_BLL_PATH}" ]; then
     chmod 0755 "${BIN_PATH}/surfd" || abort "Error: 设置 surfd 权限失败"
     ln -sf "surfd" "${BIN_PATH}/surfctl"
     [ -f "${BIN_PATH}/clash" ] && chmod 0755 "${BIN_PATH}/clash"
+    [ -f "${BIN_PATH}/meow" ] && chmod 0755 "${BIN_PATH}/meow"
     chcon -R u:object_r:system_file:s0 "${BIN_PATH}" 2>/dev/null || true
 
     "${BIN_PATH}/surfctl" config init "${SURFD_TOML}" || abort "Error: 生成默认 ${SURFD_TOML} 失败"
@@ -65,6 +66,13 @@ else
     ln -sf "surfd" "${BIN_PATH}/surfctl"
     if [ -f "${MODPATH}/box_bll/bin/clash" ]; then
         atomic_install_bin "${MODPATH}/box_bll/bin/clash" "${BIN_PATH}/clash"
+    fi
+    if [ -f "${MODPATH}/box_bll/bin/meow" ]; then
+        atomic_install_bin "${MODPATH}/box_bll/bin/meow" "${BIN_PATH}/meow"
+        ui_print "  -> 已原子更新实验性内核 meow"
+    fi
+    if [ -f "${SURFD_TOML}" ] && [ ! -x "${BIN_PATH}/meow" ] && grep -Eq '^[[:space:]]*engine[[:space:]]*=[[:space:]]*"meow"' "${SURFD_TOML}"; then
+        ui_print "! 警告：surfd.toml 当前配置为 meow，但未检测到 ${BIN_PATH}/meow，重启后 surfd 将自动回退至 mihomo"
     fi
     chcon -R u:object_r:system_file:s0 "${BIN_PATH}" 2>/dev/null || true
 
@@ -130,6 +138,8 @@ set_perm_recursive "${BOX_BLL_PATH}" 0 3005 0755 0644
 [ -d "${BOX_BLL_PATH}/run" ] && set_perm_recursive "${BOX_BLL_PATH}/run" 0 3005 0750 0640
 [ -d "${CLASH_DIR}/proxies" ] && set_perm_recursive "${CLASH_DIR}/proxies" 0 3005 0750 0640
 set_perm_recursive "${BIN_PATH}" 0 0 0755 0755
+[ -f "${BIN_PATH}/clash" ] && set_perm "${BIN_PATH}/clash" 0 3005 0755
+[ -f "${BIN_PATH}/meow" ] && set_perm "${BIN_PATH}/meow" 0 3005 0755
 set_perm "${service_dir}/Surfing_service.sh" 0 0 0700
 chcon -R u:object_r:system_file:s0 "${BIN_PATH}" 2>/dev/null || true
 

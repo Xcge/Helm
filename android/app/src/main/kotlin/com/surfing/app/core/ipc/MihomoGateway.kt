@@ -203,6 +203,8 @@ data class MihomoProxyItem(
     val all: List<String> = emptyList(),
     val history: List<MihomoDelayHistory> = emptyList(),
     val udp: Boolean = false,
+    val hidden: Boolean = false,
+    val icon: String? = null,
 ) {
     val isGroup: Boolean get() = all.isNotEmpty()
     val latestDelayMs: Int? get() = history.lastOrNull()?.delay?.takeIf { it > 0 }
@@ -290,6 +292,7 @@ data class MihomoConnectionMetadata(
     val destinationIP: String = "",
     val destinationPort: String = "",
     val sourceIP: String = "",
+    val sourcePort: String = "",
     val processPath: String = "",
     val process: String = "",
 )

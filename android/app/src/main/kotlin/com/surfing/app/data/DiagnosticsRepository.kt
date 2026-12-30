@@ -3,6 +3,8 @@ package com.surfing.app.data
 import com.surfing.app.core.ipc.MihomoGateway
 import com.surfing.app.core.ipc.SurfRpcClient
 import com.surfing.app.core.proto.ConfigAuditResult
+import com.surfing.app.core.proto.CoreEnginesResult
+import com.surfing.app.core.proto.CoreSwitchResult
 import com.surfing.app.core.proto.DaemonEvent
 import com.surfing.app.core.proto.FirewallCheckResult
 import com.surfing.app.core.proto.FirewallRepairResult
@@ -49,4 +51,16 @@ class DiagnosticsRepository(
 
     suspend fun queryDns(domain: String, recordType: String = "A"): JsonObject =
         mihomoGateway.queryDns(domain, recordType)
+
+    suspend fun getCoreEngines(): CoreEnginesResult = rpcClient.getCoreEngines()
+
+    suspend fun switchCore(
+        targetEngine: String,
+        verifyTimeoutMs: Long? = null,
+        autoRollback: Boolean = true,
+    ): CoreSwitchResult = rpcClient.switchCore(
+        targetEngine = targetEngine,
+        verifyTimeoutMs = verifyTimeoutMs,
+        autoRollback = autoRollback,
+    )
 }

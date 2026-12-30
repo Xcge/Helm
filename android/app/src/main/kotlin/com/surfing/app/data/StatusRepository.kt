@@ -39,7 +39,13 @@ class StatusRepository(
         val conn = rpcClient.ensureConnected()
         runCatching {
             rpcClient.subscribeEvents(
-                topics = listOf("core.state", "firewall.phase", "network.changed", "log.line"),
+                topics = listOf(
+                    "core.state",
+                    "core.rolled_back",
+                    "firewall.phase",
+                    "network.changed",
+                    "log.line",
+                ),
             )
         }
         return conn

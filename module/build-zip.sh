@@ -3,7 +3,7 @@
 # - 集成静态交叉编译产物 surfd（aarch64-unknown-linux-musl）
 # - 默认编译并用本地个人 keystore 签名 Android Release APK，打入包内 app/Surfing.apk
 # - 彻底移除 webroot/、Zashboard、外部 curl 与旧版 SurfingTile.zip
-# - 支持 --skip-download、--mihomo-bin <path>、--apk <path>、--no-apk、--keystore <path>、--ks-pass-file <path>
+# - 支持 --skip-download、--mihomo-bin <path>、--with-meow、--meow-bin <path>、--apk <path>、--no-apk、--keystore <path>、--ks-pass-file <path>
 
 set -euo pipefail
 
@@ -21,6 +21,8 @@ fi
 
 SKIP_DOWNLOAD=false
 MIHOMO_LOCAL_BIN=""
+WITH_MEOW=false
+MEOW_LOCAL_BIN=""
 APK_LOCAL_BIN=""
 NO_APK=false
 KEYSTORE_PATH="${SURFING_KEYSTORE:-${REPO_ROOT}/.gemini-task/signing/surfing_release.jks}"
@@ -39,6 +41,19 @@ while [ "$#" -gt 0 ]; do
                 exit 1
             fi
             MIHOMO_LOCAL_BIN="$2"
+            shift 2
+            ;;
+        --with-meow)
+            WITH_MEOW=true
+            shift
+            ;;
+        --meow-bin)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "错误：--meow-bin 需要指定本地二进制路径" >&2
+                exit 1
+            fi
+            WITH_MEOW=true
+            MEOW_LOCAL_BIN="$2"
             shift 2
             ;;
         --apk)
@@ -180,7 +195,7 @@ else
     chmod 0644 "${STAGE_DIR}/app/Surfing.apk"
 fi
 
-echo "==> 4/5 准备 mihomo 内核"
+echo "==> 4/5 准备代理内核 (mihomo / 可选 meow)"
 if [ -n "${MIHOMO_LOCAL_BIN}" ]; then
     [ -f "${MIHOMO_LOCAL_BIN}" ] || { echo "错误：指定的 mihomo 核心不存在：${MIHOMO_LOCAL_BIN}" >&2; exit 1; }
     if ! file "${MIHOMO_LOCAL_BIN}" | grep -qiE 'ELF 64-bit.*(ARM aarch64|aarch64)'; then
@@ -208,6 +223,44 @@ else
     curl -fL --retry 3 "${MIHOMO_BASE}/${latest_version}/${MIHOMO_NAME}-${latest_version}.gz" \
         | gunzip -c > "${STAGE_DIR}/box_bll/bin/clash"
     chmod 0755 "${STAGE_DIR}/box_bll/bin/clash"
+fi
+
+if [ "${WITH_MEOW}" = "true" ]; then
+    resolved_meow_bin="${MEOW_LOCAL_BIN}"
+    if [ -z "${resolved_meow_bin}" ] && [ -n "${MEOW_BIN:-}" ]; then
+        resolved_meow_bin="${MEOW_BIN}"
+    fi
+    if [ -z "${resolved_meow_bin}" ] && [ -f "${REPO_ROOT}/.gemini-task/bin/meow" ]; then
+        resolved_meow_bin="${REPO_ROOT}/.gemini-task/bin/meow"
+    fi
+
+    if [ -n "${resolved_meow_bin}" ]; then
+        [ -f "${resolved_meow_bin}" ] || { echo "错误：指定的 meow 核心不存在：${resolved_meow_bin}" >&2; exit 1; }
+        if ! file "${resolved_meow_bin}" | grep -qiE 'ELF 64-bit.*(ARM aarch64|aarch64)'; then
+            echo "错误：指定的 meow 核心不是 ARM64 ELF 可执行文件：${resolved_meow_bin}" >&2
+            exit 1
+        fi
+        cp -f "${resolved_meow_bin}" "${STAGE_DIR}/box_bll/bin/meow"
+        chmod 0755 "${STAGE_DIR}/box_bll/bin/meow"
+        echo "已注入本地实验性 meow 核心：${resolved_meow_bin} ($(ls -lh "${resolved_meow_bin}" | awk '{print $5}'))"
+    elif [ "${SKIP_DOWNLOAD}" = "true" ]; then
+        echo "已跳过 meow 下载（--skip-download，仅用于离线结构验证）"
+    elif [ -n "${MEOW_BIN_URL:-}" ]; then
+        echo "拉取实验性 meow 核心：${MEOW_BIN_URL}..."
+        if echo "${MEOW_BIN_URL}" | grep -qiE '\.gz$'; then
+            curl -fL --retry 3 "${MEOW_BIN_URL}" | gunzip -c > "${STAGE_DIR}/box_bll/bin/meow"
+        else
+            curl -fL --retry 3 "${MEOW_BIN_URL}" -o "${STAGE_DIR}/box_bll/bin/meow"
+        fi
+        if ! file "${STAGE_DIR}/box_bll/bin/meow" | grep -qiE 'ELF 64-bit.*(ARM aarch64|aarch64)'; then
+            echo "错误：拉取的 meow 核心不是 ARM64 ELF 可执行文件" >&2
+            exit 1
+        fi
+        chmod 0755 "${STAGE_DIR}/box_bll/bin/meow"
+    else
+        echo "错误：已启用 --with-meow 但未找到 meow 二进制，请通过 --meow-bin <path> 或 MEOW_BIN_URL 指定" >&2
+        exit 1
+    fi
 fi
 
 echo "==> 5/5 打包刷机 ZIP"
