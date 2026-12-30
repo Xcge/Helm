@@ -102,6 +102,81 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "helm-config"
+version = "8.2.0"
+dependencies = [
+ "ipnet",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "helm-net"
+version = "8.2.0"
+dependencies = [
+ "helm-config",
+ "helm-proto",
+ "ipnet",
+ "rustix",
+ "serde",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "helm-proc"
+version = "8.2.0"
+dependencies = [
+ "helm-config",
+ "helm-proto",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "helm-proto"
+version = "8.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "helm-watch"
+version = "8.2.0"
+dependencies = [
+ "helm-config",
+ "rustix",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "helmd"
+version = "8.2.0"
+dependencies = [
+ "helm-config",
+ "helm-net",
+ "helm-proc",
+ "helm-proto",
+ "helm-watch",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -248,81 +323,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
-]
-
-[[package]]
-name = "surf-config"
-version = "8.1.0"
-dependencies = [
- "ipnet",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "surf-net"
-version = "8.1.0"
-dependencies = [
- "ipnet",
- "rustix",
- "serde",
- "surf-config",
- "surf-proto",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "surf-proc"
-version = "8.1.0"
-dependencies = [
- "rustix",
- "serde",
- "serde_json",
- "surf-config",
- "surf-proto",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "surf-proto"
-version = "8.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "surf-watch"
-version = "8.1.0"
-dependencies = [
- "rustix",
- "surf-config",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "surfd"
-version = "8.1.0"
-dependencies = [
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "surf-config",
- "surf-net",
- "surf-proc",
- "surf-proto",
- "surf-watch",
- "tempfile",
 ]
 
 [[package]]

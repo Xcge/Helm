@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">Surfing</string>
-    <string name="tile_label">Surfing 代理</string>
+    <string name="app_name">Helm</string>
+    <string name="tile_label">Helm 代理</string>
 </resources>

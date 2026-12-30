@@ -1,0 +1,24 @@
+[package]
+name = "helmd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+helm-config = { workspace = true }
+helm-net = { workspace = true }
+helm-proc = { workspace = true }
+helm-proto = { workspace = true }
+helm-watch = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

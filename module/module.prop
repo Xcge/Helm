@@ -1,6 +1,6 @@
-id=Surfing
-name=Surfing (Rust Core)
-version=v8.1.0
-versionCode=801000
-author=GitMetaio / Surfing Refactor
-description=Surfing v8.1 稳定版：Rust 静态核心守护（surfd）+ 原生 Compose 控制面板一体化刷机包，支持全模式透明代理、可展开节点锁定与动态连接分流。
+id=Helm
+name=Helm
+version=v8.2.0
+versionCode=802000
+author=Xcge (inspired by GitMetaio/Surfing)
+description=Helm v8.2：Rust 静态核心守护（helmd）+ 原生 Compose 控制面板一体化双核透明代理刷机包（mihomo / meow-rs），致谢上游 GitMetaio/Surfing。

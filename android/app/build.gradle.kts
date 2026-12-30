@@ -5,15 +5,15 @@ plugins {
 }
 
 android {
-    namespace = "com.surfing.app"
+    namespace = "com.helm.app"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.surfing.app"
+        applicationId = "com.helm.app"
         minSdk = 33
         targetSdk = 37
-        versionCode = 801000
-        versionName = "8.1.0"
+        versionCode = 802000
+        versionName = "8.2.0"
 
         ndk {
             abiFilters += "arm64-v8a"

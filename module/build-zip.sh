@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Surfing v8 刷机包组装脚本（一体化打包 Rust surfd + mihomo + 个人签名 Surfing App APK）
-# - 集成静态交叉编译产物 surfd（aarch64-unknown-linux-musl）
-# - 默认编译并用本地个人 keystore 签名 Android Release APK，打入包内 app/Surfing.apk
-# - 彻底移除 webroot/、Zashboard、外部 curl 与旧版 SurfingTile.zip
+# Helm v8.2 刷机包组装脚本（一体化打包 Rust helmd + mihomo/meow + 个人签名 Helm App APK）
+# - 集成静态交叉编译产物 helmd（aarch64-unknown-linux-musl）
+# - 默认编译并用本地个人 keystore 签名 Android Release APK，打入包内 app/Helm.apk
+# - 彻底移除 webroot/、Zashboard、外部 curl
 # - 支持 --skip-download、--mihomo-bin <path>、--with-meow、--meow-bin <path>、--apk <path>、--no-apk、--keystore <path>、--ks-pass-file <path>
 
 set -euo pipefail
@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${REPO_ROOT}/dist"
 BUILD_TS="${BUILD_TS:-$(date +%Y%m%d_%H%M%S)}"
-STAGE_DIR="$(mktemp -d -t surfing_pkg.XXXXXX)"
+STAGE_DIR="$(mktemp -d -t helm_pkg.XXXXXX)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
 if [ -f "${HOME}/dev-env/env.sh" ]; then
@@ -25,8 +25,8 @@ WITH_MEOW=false
 MEOW_LOCAL_BIN=""
 APK_LOCAL_BIN=""
 NO_APK=false
-KEYSTORE_PATH="${SURFING_KEYSTORE:-${REPO_ROOT}/.gemini-task/signing/surfing_release.jks}"
-KS_PASS_FILE="${SURFING_KS_PASS_FILE:-${REPO_ROOT}/.gemini-task/signing/keystore.pass}"
+KEYSTORE_PATH="${HELM_KEYSTORE:-${REPO_ROOT}/.gemini-task/signing/surfing_release.jks}"
+KS_PASS_FILE="${HELM_KS_PASS_FILE:-${REPO_ROOT}/.gemini-task/signing/keystore.pass}"
 IS_ALPHA="${isAlpha:-true}"
 
 while [ "$#" -gt 0 ]; do
@@ -115,12 +115,12 @@ find_sdk_tool() {
 
 echo "==> 1/5 编译并验证 Rust 静态产物 (aarch64-unknown-linux-musl)"
 "${REPO_ROOT}/rust/scripts/build-musl.sh"
-SURFD_BIN="${REPO_ROOT}/rust/target/aarch64-unknown-linux-musl/release/surfd"
+HELMD_BIN="${REPO_ROOT}/rust/target/aarch64-unknown-linux-musl/release/helmd"
 
-echo "==> 2/5 组装极薄模块骨架（无 webroot / 无 Zashboard / 无 curl / 无 SurfingTile）"
+echo "==> 2/5 组装极薄模块骨架（无 webroot / 无 Zashboard / 无 curl）"
 mkdir -p "${STAGE_DIR}/META-INF/com/google/android"
-mkdir -p "${STAGE_DIR}/box_bll/bin"
-mkdir -p "${STAGE_DIR}/box_bll/clash"
+mkdir -p "${STAGE_DIR}/helm/bin"
+mkdir -p "${STAGE_DIR}/helm/clash"
 mkdir -p "${DIST_DIR}"
 
 cp -f "${REPO_ROOT}/META-INF/com/google/android/update-binary" "${STAGE_DIR}/META-INF/com/google/android/"
@@ -128,17 +128,17 @@ cp -f "${REPO_ROOT}/META-INF/com/google/android/updater-script" "${STAGE_DIR}/ME
 cp -f "${REPO_ROOT}/LICENSE" "${STAGE_DIR}/"
 cp -f "${REPO_ROOT}/module/module.prop" "${STAGE_DIR}/"
 cp -f "${REPO_ROOT}/module/customize.sh" "${STAGE_DIR}/"
-cp -f "${REPO_ROOT}/module/Surfing_service.sh" "${STAGE_DIR}/"
+cp -f "${REPO_ROOT}/module/Helm_service.sh" "${STAGE_DIR}/"
 cp -f "${REPO_ROOT}/module/uninstall.sh" "${STAGE_DIR}/"
 cp -f "${REPO_ROOT}/module/sepolicy.rule" "${STAGE_DIR}/"
-cp -f "${REPO_ROOT}/box_bll/block.list" "${STAGE_DIR}/box_bll/"
-cp -a "${REPO_ROOT}/box_bll/clash/." "${STAGE_DIR}/box_bll/clash/"
-rm -rf "${STAGE_DIR}/box_bll/clash/webroot"
+cp -f "${REPO_ROOT}/helm/block.list" "${STAGE_DIR}/helm/"
+cp -a "${REPO_ROOT}/helm/clash/." "${STAGE_DIR}/helm/clash/"
+rm -rf "${STAGE_DIR}/helm/clash/webroot"
 
-cp -f "${SURFD_BIN}" "${STAGE_DIR}/box_bll/bin/surfd"
-chmod 0755 "${STAGE_DIR}/box_bll/bin/surfd"
+cp -f "${HELMD_BIN}" "${STAGE_DIR}/helm/bin/helmd"
+chmod 0755 "${STAGE_DIR}/helm/bin/helmd"
 
-echo "==> 3/5 准备个人签名 Surfing App APK"
+echo "==> 3/5 准备个人签名 Helm App APK"
 if [ "${NO_APK}" = "true" ]; then
     echo "已跳过内置 APK（--no-apk）"
 else
@@ -155,7 +155,7 @@ else
         [ -f "${KS_PASS_FILE}" ] || { echo "错误：未找到 keystore 密码文件：${KS_PASS_FILE}（可通过 --ks-pass-file 指定）" >&2; exit 1; }
 
         app_ver="$(grep -E 'versionName\s*=' "${REPO_ROOT}/android/app/build.gradle.kts" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
-        [ -n "${app_ver}" ] || app_ver="8.0.1"
+        [ -n "${app_ver}" ] || app_ver="8.2.0"
 
         echo "编译 Android Release APK (v${app_ver})..."
         if [ -x "${REPO_ROOT}/android/gradlew" ]; then
@@ -171,7 +171,7 @@ else
         [ -f "${UNSIGNED_APK}" ] || { echo "错误：未找到编译产物：${UNSIGNED_APK}" >&2; exit 1; }
 
         ALIGNED_APK="${STAGE_DIR}/app-release-aligned.apk"
-        FINAL_APK="${DIST_DIR}/Surfing_${app_ver}_${BUILD_TS}.apk"
+        FINAL_APK="${DIST_DIR}/Helm_${app_ver}_${BUILD_TS}.apk"
         rm -f "${FINAL_APK}"
 
         "${ZIPALIGN_BIN}" -p -f 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
@@ -191,8 +191,8 @@ else
     fi
 
     mkdir -p "${STAGE_DIR}/app"
-    cp -f "${FINAL_APK}" "${STAGE_DIR}/app/Surfing.apk"
-    chmod 0644 "${STAGE_DIR}/app/Surfing.apk"
+    cp -f "${FINAL_APK}" "${STAGE_DIR}/app/Helm.apk"
+    chmod 0644 "${STAGE_DIR}/app/Helm.apk"
 fi
 
 echo "==> 4/5 准备代理内核 (mihomo / 可选 meow)"
@@ -202,8 +202,8 @@ if [ -n "${MIHOMO_LOCAL_BIN}" ]; then
         echo "错误：指定的 mihomo 核心不是 ARM64 ELF 可执行文件：${MIHOMO_LOCAL_BIN}" >&2
         exit 1
     fi
-    cp -f "${MIHOMO_LOCAL_BIN}" "${STAGE_DIR}/box_bll/bin/clash"
-    chmod 0755 "${STAGE_DIR}/box_bll/bin/clash"
+    cp -f "${MIHOMO_LOCAL_BIN}" "${STAGE_DIR}/helm/bin/clash"
+    chmod 0755 "${STAGE_DIR}/helm/bin/clash"
     echo "已注入本地 mihomo 核心：${MIHOMO_LOCAL_BIN}"
 elif [ "${SKIP_DOWNLOAD}" = "true" ]; then
     echo "已跳过 mihomo 下载（--skip-download，仅用于离线结构验证）"
@@ -221,8 +221,8 @@ else
     [ -n "${latest_version}" ] || { echo "获取 Mihomo 最新版本失败" >&2; exit 1; }
     echo "拉取 Mihomo ${latest_version}..."
     curl -fL --retry 3 "${MIHOMO_BASE}/${latest_version}/${MIHOMO_NAME}-${latest_version}.gz" \
-        | gunzip -c > "${STAGE_DIR}/box_bll/bin/clash"
-    chmod 0755 "${STAGE_DIR}/box_bll/bin/clash"
+        | gunzip -c > "${STAGE_DIR}/helm/bin/clash"
+    chmod 0755 "${STAGE_DIR}/helm/bin/clash"
 fi
 
 if [ "${WITH_MEOW}" = "true" ]; then
@@ -240,23 +240,23 @@ if [ "${WITH_MEOW}" = "true" ]; then
             echo "错误：指定的 meow 核心不是 ARM64 ELF 可执行文件：${resolved_meow_bin}" >&2
             exit 1
         fi
-        cp -f "${resolved_meow_bin}" "${STAGE_DIR}/box_bll/bin/meow"
-        chmod 0755 "${STAGE_DIR}/box_bll/bin/meow"
+        cp -f "${resolved_meow_bin}" "${STAGE_DIR}/helm/bin/meow"
+        chmod 0755 "${STAGE_DIR}/helm/bin/meow"
         echo "已注入本地实验性 meow 核心：${resolved_meow_bin} ($(ls -lh "${resolved_meow_bin}" | awk '{print $5}'))"
     elif [ "${SKIP_DOWNLOAD}" = "true" ]; then
         echo "已跳过 meow 下载（--skip-download，仅用于离线结构验证）"
     elif [ -n "${MEOW_BIN_URL:-}" ]; then
         echo "拉取实验性 meow 核心：${MEOW_BIN_URL}..."
         if echo "${MEOW_BIN_URL}" | grep -qiE '\.gz$'; then
-            curl -fL --retry 3 "${MEOW_BIN_URL}" | gunzip -c > "${STAGE_DIR}/box_bll/bin/meow"
+            curl -fL --retry 3 "${MEOW_BIN_URL}" | gunzip -c > "${STAGE_DIR}/helm/bin/meow"
         else
-            curl -fL --retry 3 "${MEOW_BIN_URL}" -o "${STAGE_DIR}/box_bll/bin/meow"
+            curl -fL --retry 3 "${MEOW_BIN_URL}" -o "${STAGE_DIR}/helm/bin/meow"
         fi
-        if ! file "${STAGE_DIR}/box_bll/bin/meow" | grep -qiE 'ELF 64-bit.*(ARM aarch64|aarch64)'; then
+        if ! file "${STAGE_DIR}/helm/bin/meow" | grep -qiE 'ELF 64-bit.*(ARM aarch64|aarch64)'; then
             echo "错误：拉取的 meow 核心不是 ARM64 ELF 可执行文件" >&2
             exit 1
         fi
-        chmod 0755 "${STAGE_DIR}/box_bll/bin/meow"
+        chmod 0755 "${STAGE_DIR}/helm/bin/meow"
     else
         echo "错误：已启用 --with-meow 但未找到 meow 二进制，请通过 --meow-bin <path> 或 MEOW_BIN_URL 指定" >&2
         exit 1
@@ -273,10 +273,10 @@ fi
 
 if [ "${IS_ALPHA}" = "true" ]; then
     new_ver="${base_ver} (v8-${short_hash}${dirty_suffix})"
-    out_zip="${DIST_DIR}/Surfing_v8_${short_hash}${dirty_suffix}_${BUILD_TS}.zip"
+    out_zip="${DIST_DIR}/Helm_v8_${short_hash}${dirty_suffix}_${BUILD_TS}.zip"
 else
     new_ver="${base_ver} (release-${short_hash}${dirty_suffix})"
-    out_zip="${DIST_DIR}/Surfing_${base_ver}_release_${BUILD_TS}.zip"
+    out_zip="${DIST_DIR}/Helm_${base_ver}_release_${BUILD_TS}.zip"
 fi
 
 awk -v v="${new_ver}" 'BEGIN{FS=OFS="="} $1=="version"{$2=v} {print}' \
@@ -289,4 +289,4 @@ rm -f "${out_zip}"
 echo "==> 刷机包构建完成：${out_zip}"
 ls -lh "${out_zip}"
 echo "==> 包内顶层与关键条目校验："
-unzip -l "${out_zip}" | grep -E 'module\.prop|customize\.sh|Surfing_service\.sh|uninstall\.sh|sepolicy\.rule|box_bll/bin/|app/Surfing\.apk|webroot|SurfingTile|curl' || true
+unzip -l "${out_zip}" | grep -E 'module\.prop|customize\.sh|Helm_service\.sh|uninstall\.sh|sepolicy\.rule|helm/bin/|app/Helm\.apk|webroot|curl' || true

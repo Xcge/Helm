@@ -27,9 +27,9 @@ echo "==> 3/4 单元测试 (cargo test --workspace)"
 cargo test --workspace
 
 echo "==> 4/4 静态交叉编译 (${TARGET})"
-cargo build --release --target "${TARGET}" --bin surfd
+cargo build --release --target "${TARGET}" --bin helmd
 
-BIN_PATH="${RUST_DIR}/target/${TARGET}/release/surfd"
+BIN_PATH="${RUST_DIR}/target/${TARGET}/release/helmd"
 echo "==> 构建产物验证："
 ls -lh "${BIN_PATH}"
 file "${BIN_PATH}"

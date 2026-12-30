@@ -1,27 +1,27 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/surf-proto",
-    "crates/surf-config",
-    "crates/surf-net",
-    "crates/surf-proc",
-    "crates/surf-watch",
-    "crates/surfd",
+    "crates/helm-proto",
+    "crates/helm-config",
+    "crates/helm-net",
+    "crates/helm-proc",
+    "crates/helm-watch",
+    "crates/helmd",
 ]
 
 [workspace.package]
-version = "8.1.0"
+version = "8.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
-authors = ["Surfing Refactor Contributors"]
+authors = ["Helm Contributors"]
 rust-version = "1.80"
 
 [workspace.dependencies]
-surf-proto = { path = "crates/surf-proto" }
-surf-config = { path = "crates/surf-config" }
-surf-net = { path = "crates/surf-net" }
-surf-proc = { path = "crates/surf-proc" }
-surf-watch = { path = "crates/surf-watch" }
+helm-proto = { path = "crates/helm-proto" }
+helm-config = { path = "crates/helm-config" }
+helm-net = { path = "crates/helm-net" }
+helm-proc = { path = "crates/helm-proc" }
+helm-watch = { path = "crates/helm-watch" }
 rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
