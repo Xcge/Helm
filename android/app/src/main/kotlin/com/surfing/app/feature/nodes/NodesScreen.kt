@@ -1,6 +1,12 @@
 package com.surfing.app.feature.nodes
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -8,9 +14,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -23,8 +32,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -34,7 +45,9 @@ import com.surfing.app.core.designsystem.DelayBadge
 import com.surfing.app.core.designsystem.HyperBadge
 import com.surfing.app.core.designsystem.HyperCard
 import com.surfing.app.core.designsystem.HyperCardShape
+import com.surfing.app.core.designsystem.HyperMotionTokens
 import com.surfing.app.core.designsystem.HyperOsTokens
+import com.surfing.app.core.designsystem.LocalMotionReduced
 import com.surfing.app.data.ExpandableGroupUi
 import com.surfing.app.data.GroupSelectionMode
 import com.surfing.app.data.ProxyNodeUi
@@ -137,10 +150,13 @@ fun NodesScreen(
             return
         }
 
+        val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val reduced = LocalMotionReduced.current
+
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
-            contentPadding = PaddingValues(bottom = 20.dp),
+            contentPadding = PaddingValues(bottom = 104.dp + navBottom),
         ) {
             items(state.groups, key = { it.name }) { group ->
                 val expanded = group.name in state.expandedGroupNames
@@ -149,6 +165,9 @@ fun NodesScreen(
                 val isGroupTesting = group.name in state.testingGroups
 
                 ExpandableGroupCard(
+                    modifier = Modifier.animateItem(
+                        placementSpec = HyperMotionTokens.listItemPlacement(reduced),
+                    ),
                     group = group,
                     expanded = expanded,
                     effectiveDelayMs = effectiveDelay,
@@ -179,8 +198,15 @@ private fun ExpandableGroupCard(
     onTestGroup: () -> Unit,
     onLockNode: (String) -> Unit,
     onTestSingleNode: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val active = group.isPrimaryActive
+    val reduced = LocalMotionReduced.current
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = HyperMotionTokens.floatFast(reduced),
+        label = "node_group_chevron_${group.name}",
+    )
     val borderColor = if (active) {
         MaterialTheme.colorScheme.primary
     } else {
@@ -188,7 +214,9 @@ private fun ExpandableGroupCard(
     }
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize(HyperMotionTokens.expandSpringSize(reduced)),
         shape = HyperCardShape,
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(if (active) 1.5.dp else 1.dp, borderColor),
@@ -241,10 +269,15 @@ private fun ExpandableGroupCard(
                         }
                         if (group.canExpand) {
                             Text(
-                                text = if (expanded) "▴" else "▾",
+                                text = "▾",
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (expanded) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.graphicsLayer { rotationZ = chevronRotation },
                             )
                         } else if (active) {
                             HyperBadge(text = "使用中", tone = BadgeTone.GREEN)
@@ -289,7 +322,13 @@ private fun ExpandableGroupCard(
             }
 
             // 展开区域：自动最优首项 + 全部子节点（含稳定性徽标与延迟胶囊）
-            AnimatedVisibility(visible = expanded && group.canExpand) {
+            AnimatedVisibility(
+                visible = expanded && group.canExpand,
+                enter = fadeIn(HyperMotionTokens.floatFast(reduced)) +
+                    expandVertically(HyperMotionTokens.expandSpringSize(reduced)),
+                exit = fadeOut(HyperMotionTokens.tabFadeOut(reduced)) +
+                    shrinkVertically(HyperMotionTokens.expandSpringSize(reduced)),
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()

@@ -28,18 +28,17 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/** 规则页顶部 4 格分段导航（v8.1）。 */
+/** 规则页顶部清爽 3 格分段导航（v8.2）。 */
 enum class RulesSubTab(val label: String) {
     CONNECTIONS("当前连接"),
     APP_FILTER("应用分流"),
-    WIFI_HOTSPOT("Wi-Fi/热点"),
-    MIHOMO_RULES("规则集"),
+    RULES_AND_NETWORK("规则与网络"),
 }
 
 /** 应用分流子页内部双模式切换。 */
 enum class AppFilterMode(val label: String) {
-    PROXY("代理分流"),
-    BLOCK("UID 断网"),
+    PROXY("绕过代理"),
+    BLOCK("彻底断网"),
 }
 
 /** 「当前连接」子页多维筛选胶囊（已移除不可用的本机应用筛选，并将未知来源单独统计）。 */
@@ -124,6 +123,9 @@ data class RulesUiState(
                 if (q.isEmpty()) return@filter true
                 conn.source.label.lowercase().contains(q) ||
                     conn.source.subLabel.orEmpty().lowercase().contains(q) ||
+                    conn.host.lowercase().contains(q) ||
+                    conn.destinationIp.lowercase().contains(q) ||
+                    conn.sourceIp.lowercase().contains(q) ||
                     conn.displayTarget.lowercase().contains(q) ||
                     conn.ruleSummary.lowercase().contains(q) ||
                     conn.chainSummary.lowercase().contains(q)
@@ -188,8 +190,10 @@ class RulesViewModel(
             RulesSubTab.APP_FILTER -> {
                 if (_uiState.value.apps.isEmpty()) loadApps()
             }
-            RulesSubTab.WIFI_HOTSPOT -> loadWifiAndHotspot()
-            RulesSubTab.MIHOMO_RULES -> loadMihomoRules()
+            RulesSubTab.RULES_AND_NETWORK -> {
+                loadWifiAndHotspot()
+                loadMihomoRules()
+            }
         }
     }
 
@@ -284,7 +288,7 @@ class RulesViewModel(
         runBusy("正在保存 UID 断网名单并重建规则...") {
             appFilterRepo.saveBlockList(blockedUserPackages = blocked, applyNow = true)
             _uiState.update { it.copy(hasUnsavedBlockList = false) }
-            _messages.trySend("SURF_BLOCK 断网名单已生效（共 ${blocked.size} 项）")
+            _messages.trySend("已保存断网名单（共 ${blocked.size} 项）")
         }
     }
 
@@ -483,6 +487,22 @@ class RulesViewModel(
         _uiState.update { it.copy(policy = transform(it.policy)) }
     }
 
+    /** 开关或名单变更后直接原子保存生效（未加载配置时安全跳过防覆盖）。 */
+    fun updateAndSavePolicy(transform: (NetworkPolicySettings) -> NetworkPolicySettings) {
+        val current = _uiState.value.policy
+        if (current.sha256.isBlank()) {
+            _messages.trySend("配置尚未加载，请先刷新")
+            return
+        }
+        val next = transform(current)
+        _uiState.update { it.copy(policy = next) }
+        runBusy("正在保存网络策略...") {
+            val saved = configRepo.saveNetworkPolicySettings(next)
+            _uiState.update { it.copy(policy = saved, wifiErrorMessage = null) }
+            _messages.trySend("网络策略已生效")
+        }
+    }
+
     fun updateNewSsidInput(value: String) {
         _uiState.update { it.copy(newSsidInput = value) }
     }
@@ -551,9 +571,29 @@ class RulesViewModel(
     }
 
     fun refreshRuleProvider(name: String) {
-        runBusy("正在刷新规则集 $name...") {
+        runBusy("正在更新规则库...") {
             configRepo.updateRuleProvider(name)
             _messages.trySend("规则集「$name」已更新")
+            loadMihomoRules()
+        }
+    }
+
+    /** 一键批量更新全部规则库。 */
+    fun refreshAllRuleProviders() {
+        val providers = _uiState.value.ruleProviders
+        if (providers.isEmpty()) {
+            loadMihomoRules()
+            _messages.trySend("正在刷新规则库...")
+            return
+        }
+        runBusy("正在更新规则库...") {
+            var success = 0
+            for (provider in providers) {
+                if (runSuspendCatching { configRepo.updateRuleProvider(provider.name) }.isSuccess) {
+                    success += 1
+                }
+            }
+            _messages.trySend("已更新 $success / ${providers.size} 项规则库")
             loadMihomoRules()
         }
     }

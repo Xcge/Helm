@@ -5,6 +5,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 
 /**
@@ -42,6 +43,13 @@ private val HyperOsLightColors = lightColorScheme(
     onSurface = HyperOsTokens.TextPrimaryLight,
     surfaceVariant = HyperOsTokens.SurfaceVariantLight,
     onSurfaceVariant = HyperOsTokens.TextSecondaryLight,
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF8FAFC),
+    surfaceContainer = Color(0xFFF4F6F9),
+    surfaceContainerHigh = Color(0xFFFFFFFF),
+    surfaceContainerHighest = Color(0xFFEEF2F7),
+    outline = Color(0x2614181F),
+    outlineVariant = Color(0x1214181F),
     error = HyperOsTokens.Danger,
     onError = Color.White,
 )
@@ -57,6 +65,13 @@ private val HyperOsDarkColors = darkColorScheme(
     onSurface = HyperOsTokens.TextPrimaryDark,
     surfaceVariant = HyperOsTokens.SurfaceVariantDark,
     onSurfaceVariant = HyperOsTokens.TextSecondaryDark,
+    surfaceContainerLowest = Color(0xFF0E1116),
+    surfaceContainerLow = Color(0xFF151922),
+    surfaceContainer = Color(0xFF191D25),
+    surfaceContainerHigh = Color(0xFF1E2430),
+    surfaceContainerHighest = Color(0xFF262D3B),
+    outline = Color(0x33FFFFFF),
+    outlineVariant = Color(0x14FFFFFF),
     error = Color(0xFFF87171),
     onError = Color.Black,
 )
@@ -66,8 +81,15 @@ fun SurfingTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
-    MaterialTheme(
-        colorScheme = if (darkTheme) HyperOsDarkColors else HyperOsLightColors,
-        content = content,
-    )
+    val motionPolicy = rememberSystemMotionPolicy()
+    CompositionLocalProvider(
+        LocalSurfingDarkTheme provides darkTheme,
+        LocalMotionReduced provides motionPolicy.reducedMotion,
+        LocalGlassBlurEnabled provides motionPolicy.enableGlassBlur,
+    ) {
+        MaterialTheme(
+            colorScheme = if (darkTheme) HyperOsDarkColors else HyperOsLightColors,
+            content = content,
+        )
+    }
 }

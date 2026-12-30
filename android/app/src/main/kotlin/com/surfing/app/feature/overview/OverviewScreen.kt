@@ -1,5 +1,6 @@
 package com.surfing.app.feature.overview
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +27,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,10 +43,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.surfing.app.core.designsystem.DelayBadge
 import com.surfing.app.core.designsystem.HyperCard
 import com.surfing.app.core.designsystem.HyperCardShape
+import com.surfing.app.core.designsystem.HyperMotionTokens
 import com.surfing.app.core.designsystem.HyperOsTokens
 import com.surfing.app.core.designsystem.HyperSectionHeader
 import com.surfing.app.core.designsystem.HyperSegmentedControl
 import com.surfing.app.core.designsystem.HyperSwitchRow
+import com.surfing.app.core.designsystem.LocalMotionReduced
 import com.surfing.app.core.designsystem.OfflineFallbackBanner
 import com.surfing.app.data.ConnectivityProbeItem
 import com.surfing.app.data.ProxyMethodOption
@@ -182,8 +187,8 @@ fun OverviewScreen(
             )
         }
 
-        // 3. 透明代理方式
-        HyperSectionHeader(title = "透明代理方式（surfd.toml）")
+        // 3. 代理方式
+        HyperSectionHeader(title = "代理方式")
         HyperCard(contentPaddingDp = 12) {
             HyperSegmentedControl(
                 options = ProxyMethodOption.entries.map { it to it.label },
@@ -194,7 +199,7 @@ fun OverviewScreen(
         }
 
         // 4. 分流模式
-        HyperSectionHeader(title = "分流模式（${state.coreEngineLabel}）")
+        HyperSectionHeader(title = "分流模式")
         HyperCard(contentPaddingDp = 12) {
             HyperSegmentedControl(
                 options = listOf(
@@ -217,24 +222,24 @@ fun OverviewScreen(
                 String.format(Locale.US, "%.1f MB", kb / 1024.0)
             } ?: "--"
             val pidSub = state.status?.corePid?.let { pid ->
-                state.coreVersion?.let { v -> "PID $pid · $v" } ?: "PID $pid · UDS 就绪"
+                state.coreVersion?.let { v -> "${state.coreEngineLabel} · $v" } ?: "PID $pid"
             } ?: "核心未启动"
             MetricCard(
                 modifier = Modifier.weight(1f),
-                label = "${state.coreEngineLabel} 内存 (RSS)",
+                label = "内存占用",
                 value = rssText,
                 sub = pidSub,
             )
 
-            val ipv6Val = if (state.status?.ipv6Enabled == true) "IPv6 已开启" else "IPv6 已禁用"
+            val ipv6Val = if (state.status?.ipv6Enabled == true) "IPv6 开启" else "仅 IPv4"
             val wifiSub = when {
                 state.wifi?.connected == true -> "Wi-Fi：${state.wifi.ssid ?: "已连接"}"
-                state.wifi != null -> "当前：蜂窝 / 未连 Wi-Fi"
-                else -> "网络状态待刷新"
+                state.wifi != null -> "蜂窝网络"
+                else -> "待刷新"
             }
             MetricCard(
                 modifier = Modifier.weight(1f),
-                label = "网络与双栈",
+                label = "双栈网络",
                 value = ipv6Val,
                 sub = wifiSub,
             )
@@ -243,8 +248,7 @@ fun OverviewScreen(
         // 6. 快捷网络策略开关
         HyperCard {
             HyperSwitchRow(
-                title = "IPv6 透明代理",
-                subtitle = "启用 SURF_FAKE6 双栈接管；关闭时自动挂载防泄露链",
+                title = "IPv6 代理",
                 checked = state.status?.ipv6Enabled == true,
                 onCheckedChange = onToggleIpv6,
                 enabled = !busy && state.status != null,
@@ -254,19 +258,15 @@ fun OverviewScreen(
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
             )
             HyperSwitchRow(
-                title = "Wi-Fi 自动旁路",
-                subtitle = if (state.status?.wifiBypassed == true) {
-                    "当前已触发 NET_BYPASS 直连旁路"
-                } else {
-                    "命中黑名单 SSID/BSSID 时自动旁路直连"
-                },
+                title = "Wi-Fi 旁路",
+                subtitle = if (state.status?.wifiBypassed == true) "当前已直连旁路" else null,
                 checked = state.wifiControlEnabled,
                 onCheckedChange = onToggleWifiBypass,
                 enabled = !busy && state.status != null,
             )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.navigationBarsPadding().height(104.dp))
     }
 }
 
@@ -280,42 +280,61 @@ private fun HeroStatusCard(
 ) {
     val isRunning = state.isRunning
     val isPaused = isRunning && !state.isGateArmed
+    val reduced = LocalMotionReduced.current
 
-    val bgBrush = when {
-        !isRunning -> null
-        isPaused -> Brush.linearGradient(listOf(Color(0xFFD97706), Color(0xFFB45309)))
-        else -> Brush.linearGradient(listOf(Color(0xFF0D84FF), Color(0xFF2563EB)))
-    }
+    val startColor by animateColorAsState(
+        targetValue = when {
+            !isRunning -> MaterialTheme.colorScheme.surface
+            isPaused -> Color(0xFFD97706)
+            else -> Color(0xFF0D84FF)
+        },
+        animationSpec = HyperMotionTokens.colorFast(reduced),
+        label = "hero_grad_start",
+    )
+    val endColor by animateColorAsState(
+        targetValue = when {
+            !isRunning -> MaterialTheme.colorScheme.surface
+            isPaused -> Color(0xFFB45309)
+            else -> Color(0xFF2563EB)
+        },
+        animationSpec = HyperMotionTokens.colorFast(reduced),
+        label = "hero_grad_end",
+    )
+    val bgBrush = Brush.linearGradient(listOf(startColor, endColor))
     val contentColor = if (isRunning) Color.White else MaterialTheme.colorScheme.onSurface
     val subColor = if (isRunning) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
-    val dotColor = when {
-        !isRunning -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-        isPaused -> Color(0xFFFDE68A)
-        else -> Color(0xFF4ADE80)
-    }
+    val dotColor by animateColorAsState(
+        targetValue = when {
+            !isRunning -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+            isPaused -> Color(0xFFFDE68A)
+            else -> Color(0xFF4ADE80)
+        },
+        animationSpec = HyperMotionTokens.colorFast(reduced),
+        label = "hero_dot_color",
+    )
 
     val titleText = state.busyLabel ?: when {
         !isRunning -> "代理已停止"
-        isPaused -> "已暂停（门控直连）"
-        else -> "代理运行中"
+        isPaused -> "已暂停"
+        else -> "运行中"
     }
     val metaText = when {
-        state.status == null -> "正在等待守护进程响应..."
-        !isRunning -> "防火墙规则已清零 · 直连上网中"
-        isPaused -> "${state.status.proxyMethod} · SURF_GATE_OFF · 保留常驻链"
-        else -> "${state.status.proxyMethod} · 防火墙 ${state.status.firewallPhase.name} · 已运行 ${formatUptime(state.status.uptimeSecs)}"
+        state.status == null -> "正在连接服务..."
+        !isRunning -> "已停止 · 直连上网"
+        isPaused -> "${state.status.proxyMethod} · 直连放行中"
+        else -> "${state.status.proxyMethod} · 已运行 ${formatUptime(state.status.uptimeSecs)}"
     }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = HyperCardShape,
-        color = if (bgBrush == null) MaterialTheme.colorScheme.surface else Color.Transparent,
+        color = Color.Transparent,
         shadowElevation = if (isRunning) 4.dp else 1.dp,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .then(if (bgBrush != null) Modifier.background(bgBrush) else Modifier)
+                .background(bgBrush)
                 .padding(18.dp),
         ) {
             Row(

@@ -37,6 +37,8 @@ data class ActiveConnectionUi(
     val defaultMatchType: DynamicRuleMatchType,
     val defaultMatchTarget: String,
     val rootDomainTarget: String?,
+    val sourceIp: String = "",
+    val sourcePort: String = "",
 )
 
 /**
@@ -125,6 +127,8 @@ object ConnectionResolver {
             defaultMatchType = defaultMatchType,
             defaultMatchTarget = defaultMatchTarget,
             rootDomainTarget = extractRootDomain(host),
+            sourceIp = sourceIp,
+            sourcePort = meta.sourcePort.trim(),
         )
     }
 

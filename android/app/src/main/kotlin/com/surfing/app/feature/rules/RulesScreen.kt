@@ -4,7 +4,15 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,9 +21,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,7 +64,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,18 +80,22 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.surfing.app.core.designsystem.BadgeTone
 import com.surfing.app.core.designsystem.HyperBadge
 import com.surfing.app.core.designsystem.HyperCard
+import com.surfing.app.core.designsystem.HyperCollapsibleSection
 import com.surfing.app.core.designsystem.HyperConfirmDialog
+import com.surfing.app.core.designsystem.HyperListEntryRow
+import com.surfing.app.core.designsystem.HyperMotionTokens
 import com.surfing.app.core.designsystem.HyperOsTokens
 import com.surfing.app.core.designsystem.HyperPillShape
-import com.surfing.app.core.designsystem.HyperSectionHeader
 import com.surfing.app.core.designsystem.HyperSegmentedControl
 import com.surfing.app.core.designsystem.HyperSwitchRow
+import com.surfing.app.core.designsystem.LocalMotionReduced
 import com.surfing.app.core.proto.DynamicRuleAction
 import com.surfing.app.core.proto.DynamicRuleMatchType
 import com.surfing.app.core.proto.DynamicRuleRecord
 import com.surfing.app.data.ActiveConnectionUi
 import com.surfing.app.data.AppFilterItem
 import com.surfing.app.data.ConnectionSourceKind
+import com.surfing.app.data.NetworkPolicySettings
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -89,7 +109,7 @@ fun RulesScreen(
     onReloadApps: () -> Unit,
     onAppQueryChange: (String) -> Unit,
     onToggleHideSystem: () -> Unit,
-    onSelectProxyMode: (String) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onSelectProxyMode: (String) -> Unit,
     onToggleAppProxy: (String) -> Unit,
     onToggleAppBlock: (String) -> Unit,
     onSaveProxyFilter: () -> Unit,
@@ -108,29 +128,31 @@ fun RulesScreen(
     onRequestResetDynamicRules: () -> Unit,
     onDismissResetDynamicRules: () -> Unit,
     onConfirmResetDynamicRules: () -> Unit,
-    onUpdatePolicy: ((com.surfing.app.data.NetworkPolicySettings) -> com.surfing.app.data.NetworkPolicySettings) -> Unit,
+    onUpdatePolicy: ((NetworkPolicySettings) -> NetworkPolicySettings) -> Unit,
+    onUpdateAndSavePolicy: ((NetworkPolicySettings) -> NetworkPolicySettings) -> Unit,
     onNewSsidChange: (String) -> Unit,
     onAddSsid: (String) -> Unit,
     onRemoveSsid: (String) -> Unit,
     onSaveWifiAndHotspot: () -> Unit,
     onReloadWifiAndHotspot: () -> Unit,
     onRuleQueryChange: (String) -> Unit,
-    onRefreshRuleProvider: (String) -> Unit,
+    onRefreshAllRuleProviders: () -> Unit,
     onReloadRules: () -> Unit,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    var showActiveRulesSheet by remember { mutableStateOf(false) }
 
-    // 首次进入加载应用映射（用于当前连接中文名反查与应用分流）
     LaunchedEffect(Unit) {
         if (state.apps.isEmpty() && !state.isLoading) {
             onReloadApps()
         }
     }
 
-    // 授权返回前台后自动刷新应用列表（消除 MIUIOP(10022) 包名降级）
+    // 授权返回前台后自动刷新应用列表与图标缓存
     DisposableEffect(lifecycleOwner, state.pmPermissionLimited) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME && state.pmPermissionLimited) {
+                AppIconCache.clearMissing()
                 onReloadApps()
             }
         }
@@ -141,17 +163,15 @@ fun RulesScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 18.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // 顶部 4 格规则子导航
-        HyperCard(contentPaddingDp = 10) {
-            HyperSegmentedControl(
-                options = RulesSubTab.entries.map { it to it.label },
-                selected = state.activeSubTab,
-                onSelect = onSelectSubTab,
-            )
-        }
+        // 顶部清爽 3 格分段器
+        HyperSegmentedControl(
+            options = RulesSubTab.entries.map { it to it.label },
+            selected = state.activeSubTab,
+            onSelect = onSelectSubTab,
+        )
 
         when (state.activeSubTab) {
             RulesSubTab.CONNECTIONS -> ActiveConnectionsPanel(
@@ -169,7 +189,6 @@ fun RulesScreen(
             RulesSubTab.APP_FILTER -> AppFilterContainerPanel(
                 state = state,
                 onSelectMode = onSelectAppFilterMode,
-                onSelectProxyMode = onSelectProxyMode,
                 onQueryChange = onAppQueryChange,
                 onToggleHideSystem = onToggleHideSystem,
                 onToggleAppProxy = onToggleAppProxy,
@@ -178,20 +197,20 @@ fun RulesScreen(
                 onSaveBlock = onSaveBlockList,
                 onReload = onReloadApps,
             )
-            RulesSubTab.WIFI_HOTSPOT -> WifiHotspotPanel(
+            RulesSubTab.RULES_AND_NETWORK -> RulesAndNetworkPanel(
                 state = state,
+                onRefreshAllProviders = onRefreshAllRuleProviders,
                 onUpdatePolicy = onUpdatePolicy,
+                onUpdateAndSavePolicy = onUpdateAndSavePolicy,
                 onNewSsidChange = onNewSsidChange,
                 onAddSsid = onAddSsid,
                 onRemoveSsid = onRemoveSsid,
-                onSave = onSaveWifiAndHotspot,
-                onReload = onReloadWifiAndHotspot,
-            )
-            RulesSubTab.MIHOMO_RULES -> MihomoRulesPanel(
-                state = state,
-                onQueryChange = onRuleQueryChange,
-                onRefreshProvider = onRefreshRuleProvider,
-                onReload = onReloadRules,
+                onSaveWifiAndHotspot = onSaveWifiAndHotspot,
+                onReloadWifiAndHotspot = onReloadWifiAndHotspot,
+                onOpenActiveRules = {
+                    if (state.mihomoRules.isEmpty()) onReloadRules()
+                    showActiveRulesSheet = true
+                },
             )
         }
     }
@@ -200,8 +219,6 @@ fun RulesScreen(
         ModalBottomSheet(onDismissRequest = onDismissAuditSheet) {
             DynamicAuditSheetContent(
                 records = state.dynamicRecords,
-                directCount = state.dynamicDirectCount,
-                proxyCount = state.dynamicProxyCount,
                 busy = state.busyAction != null,
                 onUndo = onUndoDynamicRule,
                 onRequestResetAll = onRequestResetDynamicRules,
@@ -209,10 +226,20 @@ fun RulesScreen(
         }
     }
 
+    if (showActiveRulesSheet) {
+        ModalBottomSheet(onDismissRequest = { showActiveRulesSheet = false }) {
+            ActiveRulesSheetContent(
+                state = state,
+                onQueryChange = onRuleQueryChange,
+                onReload = onReloadRules,
+            )
+        }
+    }
+
     if (state.showResetAuditConfirm) {
         HyperConfirmDialog(
-            title = "一键恢复全部动态规则？",
-            message = "将清空全部 ${state.dynamicRecords.size} 条动态直连/代理规则并恢复默认分流；您手工维护的「自定义规则.list」不受任何影响。",
+            title = "恢复默认分流？",
+            message = "将清空 ${state.dynamicRecords.size} 条动态修改记录，手工维护的个人规则不受影响。",
             confirmText = "确认恢复",
             isDanger = true,
             onConfirm = onConfirmResetDynamicRules,
@@ -241,87 +268,94 @@ private fun ActiveConnectionsPanel(
 
     val filtered = state.filteredConnections
     val busy = state.busyAction != null
+    var expandedConnId by remember { mutableStateOf<String?>(null) }
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val reduced = LocalMotionReduced.current
 
-    // 接入状态头部卡片
-    HyperCard(contentPaddingDp = 14) {
+    // 精简头部状态行
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(if (state.connectionsConnected) HyperOsTokens.Success else HyperOsTokens.Danger),
-                )
-                Column {
-                    val statusHeadline = if (state.connectionsConnected) {
-                        if (state.hotspotConnectionsCount > 0) {
-                            "已接入 · 活跃 ${state.activeConnections.size} · 热点 ${state.hotspotConnectionsCount} · 未知 ${state.unknownConnectionsCount}"
-                        } else {
-                            "已接入 · 活跃 ${state.activeConnections.size} 条 · 未知 ${state.unknownConnectionsCount}"
-                        }
-                    } else {
-                        "未接入 · 核心未运行"
-                    }
-                    Text(
-                        text = statusHeadline,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "累计 ↑ ${formatBytes(state.uploadTotal)} · ↓ ${formatBytes(state.downloadTotal)}",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                HyperBadge(
-                    text = "修改记录 (${state.dynamicRecords.size})",
-                    tone = if (state.dynamicRecords.isNotEmpty()) BadgeTone.BLUE else BadgeTone.GRAY,
-                    onClick = onOpenAudit,
-                )
-                HyperBadge(
-                    text = "清空",
-                    tone = BadgeTone.RED,
-                    onClick = onCloseAll,
-                )
-            }
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (state.connectionsConnected) HyperOsTokens.Success else HyperOsTokens.Danger),
+            )
+            Text(
+                text = if (state.connectionsConnected) "活跃 ${state.activeConnections.size} 条" else "核心未运行",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            HyperBadge(
+                text = "修改记录 (${state.dynamicRecords.size})",
+                tone = if (state.dynamicRecords.isNotEmpty()) BadgeTone.BLUE else BadgeTone.GRAY,
+                onClick = onOpenAudit,
+            )
+            HyperBadge(
+                text = "清空",
+                tone = BadgeTone.RED,
+                onClick = onCloseAll,
+            )
         }
     }
 
-    // 搜索框 + 5 格筛选胶囊（未知来源单独统计）
+    // 实时模糊搜索框（IP / 应用或设备 / 域名）
     OutlinedTextField(
         value = state.connectionQuery,
         onValueChange = onQueryChange,
         modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("搜索域名 / IP / 热点设备 / 命中规则 / 节点...") },
+        placeholder = { Text("搜索域名 / IP / 应用或设备...", fontSize = 13.sp) },
+        trailingIcon = if (state.connectionQuery.isNotEmpty()) {
+            {
+                Text(
+                    text = "✕",
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { onQueryChange("") }
+                        .padding(6.dp),
+                )
+            }
+        } else {
+            null
+        },
         singleLine = true,
         shape = RoundedCornerShape(14.dp),
     )
 
+    // 精简筛选胶囊
     LazyRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         items(ConnectionFilter.entries, key = { it.name }) { filter ->
             val selected = filter == state.connectionFilter
             val chipLabel = when (filter) {
-                ConnectionFilter.UNKNOWN -> "未知 (${state.unknownConnectionsCount})"
+                ConnectionFilter.ALL -> "全部"
+                ConnectionFilter.PROXY -> "代理"
+                ConnectionFilter.DIRECT -> "直连"
                 ConnectionFilter.HOTSPOT -> if (state.hotspotConnectionsCount > 0) {
-                    "热点设备 (${state.hotspotConnectionsCount})"
+                    "热点 (${state.hotspotConnectionsCount})"
                 } else {
-                    filter.label
+                    "热点"
                 }
-                else -> filter.label
+                ConnectionFilter.UNKNOWN -> if (state.unknownConnectionsCount > 0) {
+                    "未知 (${state.unknownConnectionsCount})"
+                } else {
+                    "未知"
+                }
             }
             Surface(
                 shape = HyperPillShape,
@@ -337,34 +371,28 @@ private fun ActiveConnectionsPanel(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                 )
             }
         }
     }
 
     if (!state.connectionsConnected && state.connectionsError != null && state.activeConnections.isEmpty()) {
-        HyperCard(onClick = onRefresh) {
+        HyperCard(onClick = onRefresh, contentPaddingDp = 15) {
             Text(
-                text = "当前连接未接入（点击刷新重试）",
+                text = "未接入核心（点击重试）",
                 style = MaterialTheme.typography.titleSmall,
                 color = HyperOsTokens.Danger,
                 fontWeight = FontWeight.Bold,
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = state.connectionsError,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         return
     }
 
     if (filtered.isEmpty()) {
-        HyperCard(onClick = onRefresh) {
+        HyperCard(onClick = onRefresh, contentPaddingDp = 16) {
             Text(
-                text = if (state.connectionsLoading) "正在拉取活跃连接..." else "暂无匹配的活跃连接（点击刷新）",
+                text = if (state.connectionsLoading) "正在加载..." else "暂无活跃连接",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -374,13 +402,21 @@ private fun ActiveConnectionsPanel(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(bottom = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
+        contentPadding = PaddingValues(bottom = 104.dp + navBottom),
     ) {
         items(filtered, key = { it.id }) { conn ->
-            ActiveConnectionCard(
+            val expanded = expandedConnId == conn.id
+            CompactConnectionCard(
+                modifier = Modifier.animateItem(
+                    placementSpec = HyperMotionTokens.listItemPlacement(reduced),
+                ),
                 conn = conn,
+                expanded = expanded,
                 busy = busy,
+                onToggleExpand = {
+                    expandedConnId = if (expanded) null else conn.id
+                },
                 onSwitchRule = { action, matchType, target ->
                     onSwitchRule(conn, action, matchType, target)
                 },
@@ -391,199 +427,191 @@ private fun ActiveConnectionsPanel(
 }
 
 @Composable
-private fun ActiveConnectionCard(
+private fun CompactConnectionCard(
     conn: ActiveConnectionUi,
+    expanded: Boolean,
     busy: Boolean,
+    onToggleExpand: () -> Unit,
     onSwitchRule: (DynamicRuleAction, DynamicRuleMatchType, String) -> Unit,
     onClose: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
+    val reduced = LocalMotionReduced.current
     val targetAction = if (conn.isDirect) DynamicRuleAction.PROXY else DynamicRuleAction.DIRECT
-    val primaryActionLabel = if (conn.isDirect) "改为代理" else "改为直连"
     var showGranularityMenu by remember { mutableStateOf(false) }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = HyperMotionTokens.floatFast(reduced),
+        label = "conn_chevron_${conn.id}",
+    )
 
-    val isUnknownSource = conn.source.kind == ConnectionSourceKind.SYSTEM_UNKNOWN
-    val sourceTone = when (conn.source.kind) {
-        ConnectionSourceKind.LOCAL_APP -> BadgeTone.BLUE
-        ConnectionSourceKind.EXTERNAL_DEVICE -> BadgeTone.AMBER
-        ConnectionSourceKind.SYSTEM_UNKNOWN -> BadgeTone.GRAY
+    val hostTitle = conn.host.ifBlank { conn.destinationIp }.ifBlank { conn.displayTarget }
+    val sourceDisplay = when (conn.source.kind) {
+        ConnectionSourceKind.SYSTEM_UNKNOWN -> "未知来源"
+        else -> conn.source.label
     }
+    val compactRule = conn.rulePayload.ifBlank { conn.rule }.ifBlank { "默认" }
 
-    HyperCard(contentPaddingDp = 14) {
-        if (isUnknownSource) {
-            // 方案 A：系统/未知来源不再展示碍眼的灰色「系统/未知」徽标，首行直接呈现目标地址与代理状态
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = conn.displayTarget,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                )
-                HyperBadge(
-                    text = if (conn.isDirect) "直连中" else "代理中",
-                    tone = if (conn.isDirect) BadgeTone.GREEN else BadgeTone.BLUE,
-                )
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = "流量：↑${formatBytes(conn.upload)} ↓${formatBytes(conn.download)} · 规则：${conn.ruleSummary}",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "链路：${conn.chainSummary}",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        } else {
-            // 第 1 行：已知外部设备/来源归属 + 动作徽标
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                ) {
-                    HyperBadge(text = conn.source.label, tone = sourceTone)
-                    conn.source.subLabel?.let { sub ->
-                        Text(
-                            text = sub,
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                HyperBadge(
-                    text = if (conn.isDirect) "直连中" else "代理中",
-                    tone = if (conn.isDirect) BadgeTone.GREEN else BadgeTone.BLUE,
-                )
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // 第 2 行：目标域名/IP:端口 + 单连接流量
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = conn.displayTarget,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                )
-                Text(
-                    text = "↑${formatBytes(conn.upload)} ↓${formatBytes(conn.download)}",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            // 第 3 行：命中规则与实际出口链
-            Text(
-                text = "规则：${conn.ruleSummary}",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "链路：${conn.chainSummary}",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // 操作行：默认一键切换 + 可选粒度菜单 + 断开
+    HyperCard(
+        modifier = modifier.animateContentSize(HyperMotionTokens.expandSpringSize(reduced)),
+        onClick = onToggleExpand,
+        contentPaddingDp = 14,
+    ) {
+        // 第 1 行：大字域名/IP + 右侧可点「代理 / 直连」胶囊
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Button(
-                onClick = { onSwitchRule(targetAction, conn.defaultMatchType, conn.defaultMatchTarget) },
-                enabled = !busy && conn.defaultMatchTarget.isNotBlank(),
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text(primaryActionLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            }
-
-            Box {
-                OutlinedButton(
-                    onClick = { showGranularityMenu = true },
-                    enabled = !busy,
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                    Text("粒度 ▾", fontSize = 12.sp)
-                }
-                DropdownMenu(
-                    expanded = showGranularityMenu,
-                    onDismissRequest = { showGranularityMenu = false },
-                ) {
-                    if (conn.host.isNotBlank()) {
-                        DropdownMenuItem(
-                            text = { Text("仅此域名 (${conn.host})") },
-                            onClick = {
-                                showGranularityMenu = false
-                                onSwitchRule(targetAction, DynamicRuleMatchType.DOMAIN, conn.host)
-                            },
-                        )
-                    }
-                    conn.rootDomainTarget?.let { root ->
-                        DropdownMenuItem(
-                            text = { Text("整个主域名 ($root)") },
-                            onClick = {
-                                showGranularityMenu = false
-                                onSwitchRule(targetAction, DynamicRuleMatchType.DOMAIN_SUFFIX, root)
-                            },
-                        )
-                    }
-                    if (conn.destinationIp.isNotBlank()) {
-                        DropdownMenuItem(
-                            text = { Text("按目标 IP (${conn.destinationIp})") },
-                            onClick = {
-                                showGranularityMenu = false
-                                onSwitchRule(targetAction, DynamicRuleMatchType.IP_CIDR, conn.destinationIp)
-                            },
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.weight(1f))
-
-            HyperBadge(
-                text = "断开",
-                tone = BadgeTone.RED,
-                onClick = onClose,
+            Text(
+                text = hostTitle,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 10.dp),
             )
+            HyperBadge(
+                text = if (conn.isDirect) "直连" else "代理",
+                tone = if (conn.isDirect) BadgeTone.GREEN else BadgeTone.BLUE,
+                onClick = if (!busy && conn.defaultMatchTarget.isNotBlank()) {
+                    { onSwitchRule(targetAction, conn.defaultMatchType, conn.defaultMatchTarget) }
+                } else {
+                    null
+                },
+            )
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        // 第 2 行：应用名 · 命中规则 + 折叠箭头
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "$sourceDisplay · $compactRule",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            Text(
+                text = "▾",
+                fontSize = 12.sp,
+                color = if (expanded) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.graphicsLayer { rotationZ = chevronRotation },
+            )
+        }
+
+        // 展开详情：完整链路、源/目标 IP:端口、上下行流量、粒度与断开
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(HyperMotionTokens.floatFast(reduced)) +
+                expandVertically(HyperMotionTokens.expandSpringSize(reduced)),
+            exit = fadeOut(HyperMotionTokens.tabFadeOut(reduced)) +
+                shrinkVertically(HyperMotionTokens.expandSpringSize(reduced)),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "链路：${conn.chainSummary}",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val srcAddr = buildString {
+                    append(conn.sourceIp.ifBlank { "--" })
+                    if (conn.sourcePort.isNotBlank()) append(":${conn.sourcePort}")
+                }
+                val dstAddr = buildString {
+                    append(conn.destinationIp.ifBlank { conn.host.ifBlank { "--" } })
+                    if (conn.destinationPort.isNotBlank()) append(":${conn.destinationPort}")
+                }
+                Text(
+                    text = "地址：$srcAddr → $dstAddr",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "流量：↑${formatBytes(conn.upload)} ↓${formatBytes(conn.download)}",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box {
+                            HyperBadge(
+                                text = "粒度 ▾",
+                                tone = BadgeTone.GRAY,
+                                onClick = if (!busy) ({ showGranularityMenu = true }) else null,
+                            )
+                            DropdownMenu(
+                                expanded = showGranularityMenu,
+                                onDismissRequest = { showGranularityMenu = false },
+                            ) {
+                                if (conn.host.isNotBlank()) {
+                                    DropdownMenuItem(
+                                        text = { Text("仅此域名 (${conn.host})") },
+                                        onClick = {
+                                            showGranularityMenu = false
+                                            onSwitchRule(targetAction, DynamicRuleMatchType.DOMAIN, conn.host)
+                                        },
+                                    )
+                                }
+                                conn.rootDomainTarget?.let { root ->
+                                    DropdownMenuItem(
+                                        text = { Text("整个主域名 ($root)") },
+                                        onClick = {
+                                            showGranularityMenu = false
+                                            onSwitchRule(targetAction, DynamicRuleMatchType.DOMAIN_SUFFIX, root)
+                                        },
+                                    )
+                                }
+                                if (conn.destinationIp.isNotBlank()) {
+                                    DropdownMenuItem(
+                                        text = { Text("按目标 IP (${conn.destinationIp})") },
+                                        onClick = {
+                                            showGranularityMenu = false
+                                            onSwitchRule(targetAction, DynamicRuleMatchType.IP_CIDR, conn.destinationIp)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        HyperBadge(
+                            text = "断开",
+                            tone = BadgeTone.RED,
+                            onClick = onClose,
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -591,13 +619,11 @@ private fun ActiveConnectionCard(
 @Composable
 private fun DynamicAuditSheetContent(
     records: List<DynamicRuleRecord>,
-    directCount: Int,
-    proxyCount: Int,
     busy: Boolean,
     onUndo: (String) -> Unit,
     onRequestResetAll: () -> Unit,
 ) {
-    val timeFormatter = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
+    val timeFormatter = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
 
     Column(
         modifier = Modifier
@@ -610,24 +636,17 @@ private fun DynamicAuditSheetContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "动态规则修改记录 (${records.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "动态直连 $directCount 条 · 动态代理 $proxyCount 条（与自定义规则.list 隔离）",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            Text(
+                text = "修改记录",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
             if (records.isNotEmpty()) {
                 TextButton(
                     onClick = onRequestResetAll,
                     enabled = !busy,
                 ) {
-                    Text("一键恢复全部", color = HyperOsTokens.Danger, fontWeight = FontWeight.Bold)
+                    Text("一键恢复", color = HyperOsTokens.Danger, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -635,12 +654,18 @@ private fun DynamicAuditSheetContent(
         Spacer(modifier = Modifier.height(10.dp))
 
         if (records.isEmpty()) {
-            Text(
-                text = "当前没有任何动态修改记录；在「当前连接」中点击「改为直连 / 改为代理」后将自动记录在此并支持随时撤销。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(vertical = 18.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 28.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "暂无修改记录",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             return
         }
 
@@ -691,23 +716,21 @@ private fun DynamicAuditSheetContent(
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = rec.ruleLine,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
+                                text = rec.target.ifBlank { rec.ruleLine },
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${timeFormatter.format(Date(rec.tsMs))} · 原规则：${rec.prevRule.ifBlank { "--" }}",
+                                text = timeFormatter.format(Date(rec.tsMs)),
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         HyperBadge(
                             text = "撤销",
-                            tone = BadgeTone.RED,
+                            tone = BadgeTone.BLUE,
                             onClick = if (busy) null else ({ onUndo(rec.id) }),
                         )
                     }
@@ -721,7 +744,6 @@ private fun DynamicAuditSheetContent(
 private fun AppFilterContainerPanel(
     state: RulesUiState,
     onSelectMode: (AppFilterMode) -> Unit,
-    onSelectProxyMode: (String) -> Unit,
     onQueryChange: (String) -> Unit,
     onToggleHideSystem: () -> Unit,
     onToggleAppProxy: (String) -> Unit,
@@ -731,37 +753,33 @@ private fun AppFilterContainerPanel(
     onReload: () -> Unit,
 ) {
     val context = LocalContext.current
+    val busy = state.busyAction != null
+    val isBlock = state.appFilterMode == AppFilterMode.BLOCK
+    val hasUnsaved = if (isBlock) state.hasUnsavedBlockList else state.hasUnsavedProxyFilter
 
-    // 澎湃 OS MIUIOP(10022)「读取应用列表」权限受限时展示琥珀色友好引导条
+    // 单行紧凑权限提示条
     if (state.pmPermissionLimited) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(14.dp),
             color = HyperOsTokens.Warning.copy(alpha = 0.16f),
-            border = BorderStroke(1.dp, HyperOsTokens.Warning.copy(alpha = 0.35f)),
+            border = BorderStroke(1.dp, HyperOsTokens.Warning.copy(alpha = 0.30f)),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                    Text(
-                        text = "读取应用列表权限未开启，当前显示包名",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "所有用户应用均已完整列出且可勾选；授权后自动显示中文应用名",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    text = "未开读取应用列表",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
                 HyperBadge(
-                    text = "去授权",
+                    text = "去开启",
                     tone = BadgeTone.AMBER,
                     onClick = { openAppPermissionSettings(context) },
                 )
@@ -769,34 +787,87 @@ private fun AppFilterContainerPanel(
         }
     }
 
-    // 代理分流 / UID 断网双模式切换胶囊
-    HyperCard(contentPaddingDp = 8) {
-        HyperSegmentedControl(
-            options = AppFilterMode.entries.map { it to it.label },
-            selected = state.appFilterMode,
-            onSelect = onSelectMode,
-        )
+    // 合并后的轻量双模式切换：绕过代理 / 彻底断网
+    HyperSegmentedControl(
+        options = listOf(
+            AppFilterMode.PROXY to if (state.proxyMode == "whitelist") "仅代理选中" else AppFilterMode.PROXY.label,
+            AppFilterMode.BLOCK to AppFilterMode.BLOCK.label,
+        ),
+        selected = state.appFilterMode,
+        onSelect = onSelectMode,
+    )
+
+    if (!isBlock && state.proxyMode == "core") {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+        ) {
+            Text(
+                text = "当前为纯 Core 模式，可在「诊断 → 订阅与设置」切回黑/白名单",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
     }
 
-    when (state.appFilterMode) {
-        AppFilterMode.PROXY -> AppProxyPanel(
-            state = state,
-            onSelectProxyMode = onSelectProxyMode,
-            onQueryChange = onQueryChange,
-            onToggleHideSystem = onToggleHideSystem,
-            onToggleApp = onToggleAppProxy,
-            onSave = onSaveProxy,
-            onReload = onReload,
+    OutlinedTextField(
+        value = state.appQuery,
+        onValueChange = onQueryChange,
+        modifier = Modifier.fillMaxWidth(),
+        placeholder = { Text("搜索应用或包名...", fontSize = 13.sp) },
+        trailingIcon = if (state.appQuery.isNotEmpty()) {
+            {
+                Text(
+                    text = "✕",
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { onQueryChange("") }
+                        .padding(6.dp),
+                )
+            }
+        } else {
+            null
+        },
+        singleLine = true,
+        shape = RoundedCornerShape(14.dp),
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        HyperBadge(
+            text = if (state.hideSystemApps) "已隐藏系统" else "全部应用",
+            tone = if (state.hideSystemApps) BadgeTone.BLUE else BadgeTone.GRAY,
+            onClick = onToggleHideSystem,
         )
-        AppFilterMode.BLOCK -> AppBlockPanel(
-            state = state,
-            onQueryChange = onQueryChange,
-            onToggleHideSystem = onToggleHideSystem,
-            onToggleBlock = onToggleAppBlock,
-            onSave = onSaveBlock,
-            onReload = onReload,
-        )
+        Button(
+            onClick = if (isBlock) onSaveBlock else onSaveProxy,
+            enabled = !busy,
+            shape = RoundedCornerShape(12.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 7.dp),
+        ) {
+            Text(
+                text = if (hasUnsaved) "保存 •" else "保存",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
     }
+
+    AppListBody(
+        apps = state.filteredApps,
+        isLoading = state.isLoading,
+        errorMessage = state.errorMessage,
+        isBlockMode = isBlock,
+        onToggle = if (isBlock) onToggleAppBlock else onToggleAppProxy,
+        onReload = onReload,
+    )
 }
 
 private fun openAppPermissionSettings(context: Context) {
@@ -817,143 +888,6 @@ private fun openAppPermissionSettings(context: Context) {
 }
 
 @Composable
-private fun AppProxyPanel(
-    state: RulesUiState,
-    onSelectProxyMode: (String) -> Unit,
-    onQueryChange: (String) -> Unit,
-    onToggleHideSystem: () -> Unit,
-    onToggleApp: (String) -> Unit,
-    onSave: () -> Unit,
-    onReload: () -> Unit,
-) {
-    val busy = state.busyAction != null
-
-    HyperCard(contentPaddingDp = 10) {
-        HyperSegmentedControl(
-            options = listOf(
-                "blacklist" to "黑名单绕过",
-                "whitelist" to "白名单代理",
-                "core" to "纯 Core",
-            ),
-            selected = state.proxyMode,
-            onSelect = onSelectProxyMode,
-            enabled = !busy,
-        )
-    }
-
-    AppSearchToolbar(
-        query = state.appQuery,
-        hideSystem = state.hideSystemApps,
-        hasUnsaved = state.hasUnsavedProxyFilter,
-        busy = busy,
-        onQueryChange = onQueryChange,
-        onToggleHideSystem = onToggleHideSystem,
-        onSave = onSave,
-    )
-
-    if (state.proxyMode == "core") {
-        HyperCard {
-            Text(
-                text = "当前处于「纯 Core / TUN」模式，分应用列表不会生效；切回黑名单或白名单即可启用 UID 级精准分流。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-
-    AppListBody(
-        apps = state.filteredApps,
-        isLoading = state.isLoading,
-        errorMessage = state.errorMessage,
-        isBlockMode = false,
-        onToggle = onToggleApp,
-        onReload = onReload,
-    )
-}
-
-@Composable
-private fun AppBlockPanel(
-    state: RulesUiState,
-    onQueryChange: (String) -> Unit,
-    onToggleHideSystem: () -> Unit,
-    onToggleBlock: (String) -> Unit,
-    onSave: () -> Unit,
-    onReload: () -> Unit,
-) {
-    val busy = state.busyAction != null
-    HyperCard(contentPaddingDp = 14) {
-        Text(
-            text = "开启后写入 block.list，通过 SURF_BLOCK 链彻底阻断该应用 TCP/UDP 联网（连直连均拒绝）。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-
-    AppSearchToolbar(
-        query = state.appQuery,
-        hideSystem = state.hideSystemApps,
-        hasUnsaved = state.hasUnsavedBlockList,
-        busy = busy,
-        onQueryChange = onQueryChange,
-        onToggleHideSystem = onToggleHideSystem,
-        onSave = onSave,
-    )
-
-    AppListBody(
-        apps = state.filteredApps,
-        isLoading = state.isLoading,
-        errorMessage = state.errorMessage,
-        isBlockMode = true,
-        onToggle = onToggleBlock,
-        onReload = onReload,
-    )
-}
-
-@Composable
-private fun AppSearchToolbar(
-    query: String,
-    hideSystem: Boolean,
-    hasUnsaved: Boolean,
-    busy: Boolean,
-    onQueryChange: (String) -> Unit,
-    onToggleHideSystem: () -> Unit,
-    onSave: () -> Unit,
-) {
-    OutlinedTextField(
-        value = query,
-        onValueChange = onQueryChange,
-        modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("搜索应用名 / 包名 / 999 双开...") },
-        singleLine = true,
-        shape = RoundedCornerShape(14.dp),
-    )
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        HyperBadge(
-            text = if (hideSystem) "已隐藏系统应用" else "显示全部应用",
-            tone = if (hideSystem) BadgeTone.BLUE else BadgeTone.GRAY,
-            onClick = onToggleHideSystem,
-        )
-        Button(
-            onClick = onSave,
-            enabled = !busy,
-            shape = RoundedCornerShape(12.dp),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        ) {
-            Text(
-                text = if (hasUnsaved) "应用生效 •" else "应用生效",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-    }
-}
-
-@Composable
 private fun AppListBody(
     apps: List<AppFilterItem>,
     isLoading: Boolean,
@@ -962,10 +896,13 @@ private fun AppListBody(
     onToggle: (String) -> Unit,
     onReload: () -> Unit,
 ) {
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val reduced = LocalMotionReduced.current
+
     if (errorMessage != null) {
-        HyperCard(onClick = onReload) {
+        HyperCard(onClick = onReload, contentPaddingDp = 15) {
             Text(
-                text = "加载应用失败（点击重试）：$errorMessage",
+                text = "加载应用失败（点击重试）",
                 style = MaterialTheme.typography.bodySmall,
                 color = HyperOsTokens.Danger,
             )
@@ -973,9 +910,9 @@ private fun AppListBody(
         return
     }
     if (isLoading && apps.isEmpty()) {
-        HyperCard {
+        HyperCard(contentPaddingDp = 15) {
             Text(
-                text = "正在扫描本机主空间与双开空间 UID...",
+                text = "正在加载应用列表...",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -996,16 +933,22 @@ private fun AppListBody(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 12.dp),
+                contentPadding = PaddingValues(bottom = 104.dp + navBottom),
             ) {
                 items(apps, key = { it.userPackageKey }) { app ->
-                    AppToggleRow(
-                        app = app,
-                        checked = if (isBlockMode) app.isBlocked else app.inProxyList,
-                        isDanger = isBlockMode,
-                        onToggle = { onToggle(app.userPackageKey) },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+                    Column(
+                        modifier = Modifier.animateItem(
+                            placementSpec = HyperMotionTokens.listItemPlacement(reduced),
+                        ),
+                    ) {
+                        AppToggleRow(
+                            app = app,
+                            checked = if (isBlockMode) app.isBlocked else app.inProxyList,
+                            isDanger = isBlockMode,
+                            onToggle = { onToggle(app.userPackageKey) },
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+                    }
                 }
             }
         }
@@ -1019,6 +962,18 @@ private fun AppToggleRow(
     isDanger: Boolean,
     onToggle: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val iconPx = with(LocalDensity.current) { 40.dp.roundToPx() }
+    var iconBitmap by remember(app.packageName) {
+        mutableStateOf<ImageBitmap?>(AppIconCache.getCached(app.packageName))
+    }
+
+    LaunchedEffect(app.packageName) {
+        if (iconBitmap == null && !AppIconCache.isKnownMissing(app.packageName)) {
+            iconBitmap = AppIconCache.loadIcon(context, app.packageName, iconPx)
+        }
+    }
+
     val avatarColor = AVATAR_COLORS[(app.packageName.hashCode() and 0x7FFFFFFF) % AVATAR_COLORS.size]
     val glyph = app.label.firstOrNull()?.uppercaseChar()?.toString() ?: "A"
 
@@ -1028,45 +983,66 @@ private fun AppToggleRow(
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(avatarColor),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = if (app.isDualSpace) "双" else glyph,
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
+        val loaded = iconBitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = app.label,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(11.dp)),
             )
-        }
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(avatarColor),
+                contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = app.label,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    text = if (app.isDualSpace) "双" else glyph,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
                 )
-                if (app.isDualSpace) {
-                    HyperBadge(text = "双开 ${app.userId}", tone = BadgeTone.BLUE)
-                }
             }
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        Row(
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Text(
-                text = "${app.userPackageKey} · UID ${app.effectiveUid}",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = app.label,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
+            if (app.isDualSpace) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "双开",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
         }
+
         Switch(
             checked = checked,
             onCheckedChange = { onToggle() },
@@ -1079,29 +1055,29 @@ private fun AppToggleRow(
 }
 
 @Composable
-private fun WifiHotspotPanel(
+private fun RulesAndNetworkPanel(
     state: RulesUiState,
-    onUpdatePolicy: ((com.surfing.app.data.NetworkPolicySettings) -> com.surfing.app.data.NetworkPolicySettings) -> Unit,
+    onRefreshAllProviders: () -> Unit,
+    onUpdatePolicy: ((NetworkPolicySettings) -> NetworkPolicySettings) -> Unit,
+    onUpdateAndSavePolicy: ((NetworkPolicySettings) -> NetworkPolicySettings) -> Unit,
     onNewSsidChange: (String) -> Unit,
     onAddSsid: (String) -> Unit,
     onRemoveSsid: (String) -> Unit,
-    onSave: () -> Unit,
-    onReload: () -> Unit,
+    onSaveWifiAndHotspot: () -> Unit,
+    onReloadWifiAndHotspot: () -> Unit,
+    onOpenActiveRules: () -> Unit,
 ) {
     val policy = state.policy
     val busy = state.busyAction != null
     val policyLoaded = policy.sha256.isNotBlank()
-
-    if (state.wifiErrorMessage != null && !policyLoaded) {
-        HyperCard(onClick = onReload) {
-            Text(
-                text = "无法读取 Wi-Fi 与热点策略（点击重试）：${state.wifiErrorMessage}",
-                style = MaterialTheme.typography.bodySmall,
-                color = HyperOsTokens.Danger,
-            )
-        }
-        return
-    }
+    var wifiListExpanded by remember { mutableStateOf(false) }
+    var advancedExpanded by remember { mutableStateOf(false) }
+    val reduced = LocalMotionReduced.current
+    val wifiChevron by animateFloatAsState(
+        targetValue = if (wifiListExpanded) 180f else 0f,
+        animationSpec = HyperMotionTokens.floatFast(reduced),
+        label = "wifi_list_chevron",
+    )
 
     Column(
         modifier = Modifier
@@ -1109,256 +1085,348 @@ private fun WifiHotspotPanel(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        HyperCard {
-            val wifi = state.currentWifi
+        // 1. 顶部极简规则库卡
+        HyperCard(contentPaddingDp = 15) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                     Text(
-                        text = if (wifi?.connected == true) {
-                            "当前 Wi-Fi：${wifi.ssid ?: "(未知 SSID)"}"
-                        } else {
-                            "当前未连接 Wi-Fi"
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
+                        text = "规则库",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "BSSID：${wifi?.bssid ?: "--"}",
+                        text = "${state.ruleProviders.size} 项规则集",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (wifi?.connected == true && !wifi.ssid.isNullOrBlank()) {
-                    OutlinedButton(
-                        onClick = { onAddSsid(wifi.ssid) },
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text("加入名单", fontSize = 12.sp)
-                    }
-                }
+                HyperBadge(
+                    text = if (busy) "更新中..." else "一键更新",
+                    tone = BadgeTone.BLUE,
+                    onClick = if (busy) null else onRefreshAllProviders,
+                )
             }
         }
 
-        HyperSectionHeader(title = "Wi-Fi / 蜂窝自动旁路策略")
-        HyperCard {
-            HyperSwitchRow(
-                title = "启用自动网络策略",
-                subtitle = "由 surfd 原生监听网络变化自动切换旁路",
-                checked = policy.wifiControlEnable,
-                onCheckedChange = { v -> onUpdatePolicy { it.copy(wifiControlEnable = v) } },
-            )
-            HyperSwitchRow(
-                title = "蜂窝数据走代理",
-                subtitle = "关闭后使用 4G/5G 时自动旁路直连",
-                checked = policy.enableCellularProxy,
-                onCheckedChange = { v -> onUpdatePolicy { it.copy(enableCellularProxy = v) } },
-            )
-            HyperSwitchRow(
-                title = "Wi-Fi 网络走代理",
-                subtitle = "开启后按下方 SSID 名单细粒度控制",
-                checked = policy.enableWifiProxy,
-                onCheckedChange = { v -> onUpdatePolicy { it.copy(enableWifiProxy = v) } },
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            HyperSegmentedControl(
-                options = listOf("blacklist" to "黑名单（命中直连）", "whitelist" to "白名单（仅命中代理）"),
-                selected = policy.wifiListMode,
-                onSelect = { m -> onUpdatePolicy { it.copy(wifiListMode = m) } },
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = state.newSsidInput,
-                    onValueChange = onNewSsidChange,
-                    modifier = Modifier.weight(1f),
-                    placeholder = { Text("输入 Wi-Fi SSID 名称") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                )
-                OutlinedButton(
-                    onClick = { onAddSsid(state.newSsidInput) },
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text("添加", fontSize = 12.sp)
-                }
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            val ssids = state.activeWifiSsidList
-            if (ssids.isEmpty()) {
+        if (state.wifiErrorMessage != null && !policyLoaded) {
+            HyperCard(onClick = onReloadWifiAndHotspot, contentPaddingDp = 14) {
                 Text(
-                    text = "当前名单为空",
+                    text = "网络策略加载失败（点击重试）",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = HyperOsTokens.Danger,
                 )
-            } else {
-                for (ssid in ssids) {
+            }
+        } else {
+            // 2. 常用网络开关卡（热点共享代理 + 连指定 Wi-Fi 自动暂停）
+            HyperCard(
+                modifier = Modifier.animateContentSize(HyperMotionTokens.expandSpringSize(reduced)),
+                contentPaddingDp = 15,
+            ) {
+                HyperSwitchRow(
+                    title = "热点共享代理",
+                    checked = policy.enableApProxy,
+                    onCheckedChange = { enabled ->
+                        onUpdateAndSavePolicy {
+                            it.copy(
+                                enableApProxy = enabled,
+                                tetherOffload = !enabled,
+                            )
+                        }
+                    },
+                    enabled = !busy && policyLoaded,
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 6.dp),
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { wifiListExpanded = !wifiListExpanded }
+                            .padding(end = 10.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(ssid, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        HyperBadge(
-                            text = "移除",
-                            tone = BadgeTone.RED,
-                            onClick = { onRemoveSsid(ssid) },
+                        Text(
+                            text = "指定 Wi-Fi 暂停",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "▾",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.graphicsLayer { rotationZ = wifiChevron },
                         )
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+                    Switch(
+                        checked = policy.wifiControlEnable,
+                        onCheckedChange = { enabled ->
+                            onUpdateAndSavePolicy { it.copy(wifiControlEnable = enabled) }
+                        },
+                        enabled = !busy && policyLoaded,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = MaterialTheme.colorScheme.primary,
+                        ),
+                    )
                 }
+
+                AnimatedVisibility(
+                    visible = wifiListExpanded,
+                    enter = fadeIn(HyperMotionTokens.floatFast(reduced)) +
+                        expandVertically(HyperMotionTokens.expandSpringSize(reduced)),
+                    exit = fadeOut(HyperMotionTokens.tabFadeOut(reduced)) +
+                        shrinkVertically(HyperMotionTokens.expandSpringSize(reduced)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
+
+                        val ssids = state.activeWifiSsidList
+                        if (ssids.isEmpty()) {
+                            Text(
+                                text = "暂未添加 Wi-Fi 名称",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            ssids.forEach { ssid ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = ssid,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    )
+                                    HyperBadge(
+                                        text = "移除",
+                                        tone = BadgeTone.RED,
+                                        onClick = {
+                                            onRemoveSsid(ssid)
+                                            onSaveWifiAndHotspot()
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = state.newSsidInput,
+                                onValueChange = onNewSsidChange,
+                                modifier = Modifier.weight(1f),
+                                placeholder = { Text("输入 Wi-Fi 名称", fontSize = 13.sp) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    if (state.newSsidInput.isNotBlank()) {
+                                        onAddSsid(state.newSsidInput)
+                                        onSaveWifiAndHotspot()
+                                    }
+                                },
+                                enabled = !busy && policyLoaded && state.newSsidInput.isNotBlank(),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Text("添加", fontSize = 12.sp)
+                            }
+                        }
+
+                        val curSsid = state.currentWifi?.takeIf { it.connected }?.ssid?.takeIf { it.isNotBlank() }
+                        if (curSsid != null && curSsid !in ssids) {
+                            HyperBadge(
+                                text = "+ 添加当前 Wi-Fi（$curSsid）",
+                                tone = BadgeTone.BLUE,
+                                onClick = {
+                                    onAddSsid(curSsid)
+                                    onSaveWifiAndHotspot()
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. 高级网络（默认折叠）
+            HyperCollapsibleSection(
+                title = "高级网络",
+                expanded = advancedExpanded,
+                onToggle = { advancedExpanded = !advancedExpanded },
+            ) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
+                HyperSwitchRow(
+                    title = "放行 IKE",
+                    checked = policy.bypassIkeNatt,
+                    onCheckedChange = { enabled ->
+                        onUpdateAndSavePolicy { it.copy(bypassIkeNatt = enabled) }
+                    },
+                    enabled = !busy && policyLoaded,
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = policy.apBypassDns,
+                        onValueChange = { dns -> onUpdatePolicy { it.copy(apBypassDns = dns) } },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("热点旁路 DNS", fontSize = 12.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    OutlinedButton(
+                        onClick = onSaveWifiAndHotspot,
+                        enabled = !busy && policyLoaded,
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("保存", fontSize = 12.sp)
+                    }
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                )
+                HyperListEntryRow(
+                    title = "查看生效规则",
+                    valueText = "${state.mihomoRules.size} 条",
+                    onClick = onOpenActiveRules,
+                )
             }
         }
 
-        HyperSectionHeader(title = "热点共享与高级穿透")
-        HyperCard {
-            HyperSwitchRow(
-                title = "热点设备共享代理 (enable_ap_proxy)",
-                subtitle = "关闭时自动为热点分配直连 DNS 防断网",
-                checked = policy.enableApProxy,
-                onCheckedChange = { v -> onUpdatePolicy { it.copy(enableApProxy = v) } },
-            )
-            HyperSwitchRow(
-                title = "保持硬件 Tethering Offload",
-                subtitle = "默认关闭 (false) 防止热点流量绕过 Netfilter",
-                checked = policy.tetherOffload,
-                onCheckedChange = { v -> onUpdatePolicy { it.copy(tetherOffload = v) } },
-            )
-            HyperSwitchRow(
-                title = "放行 IKE/NAT-T (UDP 500/4500)",
-                subtitle = "保证 VoWiFi / Wi-Fi Calling 与 IPSec VPN 正常穿透",
-                checked = policy.bypassIkeNatt,
-                onCheckedChange = { v -> onUpdatePolicy { it.copy(bypassIkeNatt = v) } },
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            OutlinedTextField(
-                value = policy.apBypassDns,
-                onValueChange = { dns -> onUpdatePolicy { it.copy(apBypassDns = dns) } },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("热点旁路直连 DNS (ap_bypass_dns)") },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-            )
-        }
-
-        Button(
-            onClick = onSave,
-            enabled = !busy && policyLoaded && !state.isLoading,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            contentPadding = PaddingValues(vertical = 13.dp),
-        ) {
-            Text(
-                text = state.busyAction ?: if (policyLoaded) "保存并原子应用策略" else "正在加载当前配置...",
-                fontWeight = FontWeight.Bold,
-            )
-        }
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.navigationBarsPadding().height(104.dp))
     }
 }
 
 @Composable
-private fun MihomoRulesPanel(
+private fun ActiveRulesSheetContent(
     state: RulesUiState,
     onQueryChange: (String) -> Unit,
-    onRefreshProvider: (String) -> Unit,
     onReload: () -> Unit,
 ) {
-    if (state.rulesErrorMessage != null) {
-        HyperCard(onClick = onReload) {
+    val filteredRules = state.filteredMihomoRules
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp)
+            .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
             Text(
-                text = "无法读取 Mihomo 规则（点击重试）：${state.rulesErrorMessage}",
+                text = "生效规则 (${state.mihomoRules.size})",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            HyperBadge(
+                text = "刷新",
+                tone = BadgeTone.BLUE,
+                onClick = onReload,
+            )
+        }
+
+        OutlinedTextField(
+            value = state.ruleQuery,
+            onValueChange = onQueryChange,
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("搜索域名 / 策略组...", fontSize = 13.sp) },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+        )
+
+        if (state.rulesErrorMessage != null) {
+            Text(
+                text = "读取规则失败，请确认核心运行中",
                 style = MaterialTheme.typography.bodySmall,
                 color = HyperOsTokens.Danger,
             )
+            return
         }
-        return
-    }
 
-    val filteredRules = state.filteredMihomoRules
-
-    OutlinedTextField(
-        value = state.ruleQuery,
-        onValueChange = onQueryChange,
-        modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("搜索域名 / IP / 策略组（共 ${state.mihomoRules.size} 条）...") },
-        singleLine = true,
-        shape = RoundedCornerShape(14.dp),
-    )
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(bottom = 16.dp),
-    ) {
-        if (state.ruleProviders.isNotEmpty()) {
-            item(key = "providers_header", contentType = "header") {
-                HyperSectionHeader(title = "规则集提供者 (${state.ruleProviders.size})")
-            }
-            items(state.ruleProviders, key = { "rp_${it.name}" }, contentType = { "provider" }) { provider ->
-                HyperCard(contentPaddingDp = 14) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(380.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            itemsIndexed(
+                items = filteredRules,
+                key = { idx, r -> "rule_${idx}_${r.type}_${r.payload}" },
+            ) { _, rule ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(provider.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
-                                text = "${provider.behavior} · ${provider.ruleCount} 条规则 · ${provider.vehicleType}",
+                                text = rule.payload.ifBlank { rule.type },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = rule.type,
                                 fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        HyperBadge(
-                            text = "刷新",
-                            tone = BadgeTone.BLUE,
-                            onClick = { onRefreshProvider(provider.name) },
-                        )
+                        HyperBadge(text = rule.proxy, tone = BadgeTone.GRAY)
                     }
-                }
-            }
-        }
-
-        item(key = "rules_header", contentType = "header") {
-            HyperSectionHeader(title = "生效分流规则（显示前 ${filteredRules.size} 条）")
-        }
-        itemsIndexed(
-            items = filteredRules,
-            key = { idx, r -> "rule_${idx}_${r.type}_${r.payload}" },
-            contentType = { _, _ -> "rule" },
-        ) { _, rule ->
-            HyperCard(contentPaddingDp = 12) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(
-                            text = rule.payload.ifBlank { rule.type },
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = rule.type,
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    HyperBadge(text = rule.proxy, tone = BadgeTone.GRAY)
                 }
             }
         }
