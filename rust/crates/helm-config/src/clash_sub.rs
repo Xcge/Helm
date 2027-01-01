@@ -333,6 +333,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_dual_stack_ipv6_dns_listen_port() {
+        let yaml = "\
+redir-port: 7891
+tproxy-port: 1536
+dns:
+  enable: true
+  listen: \"[::]:1053\"
+";
+        let report = audit_clash_config(yaml);
+        assert_eq!(report.ports.dns_listen_port, Some(1053));
+        assert!(report
+            .check_port_consistency(&HelmdConfig::default())
+            .is_empty());
+    }
+
+    #[test]
     fn detects_legacy_external_ui_and_wildcard_controller_exposure() {
         let legacy_yaml = "\
 external-controller: 0.0.0.0:9090

@@ -25,7 +25,7 @@ pub use inspect::{
 };
 pub use neighbor::{parse_ip_neigh, parse_proc_net_arp, read_neighbors};
 pub use plan::{
-    build_rule_plan, render_gate_switch_commands, render_local_ip_sync_batch,
+    build_rule_plan, ipv6_dns_tproxy_port, render_gate_switch_commands, render_local_ip_sync_batch,
     render_net_bypass_batch, GateTarget, IpFamily, RestoreBatch, RulePlan, TableKind, FWMARK_HEX,
     FWMARK_MASK_DEC, ROUTE_TABLE_ID,
 };

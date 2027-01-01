@@ -153,7 +153,7 @@ hosts: # 如有需求可以使用模块自带的本地挂载，不建议放这�
 dns:
   enable: true
   ipv6: true
-  listen: 0.0.0.0:1053
+  listen: "[::]:1053"
   fake-ip-range: 198.18.0.0/16
   fake-ip-range6: fdfe:dcba:9876::/64
   enhanced-mode: fake-ip # redir-host
@@ -387,6 +387,12 @@ rule-providers:
   动态代理:
     <<: *Local
     path: ./etc/dynamic_proxy.list
+  永久直连:
+    <<: *Local
+    path: ./etc/permanent_direct.list
+  永久代理:
+    <<: *Local
+    path: ./etc/permanent_proxy.list
   自定义规则: # 主要用于广告/业务误杀自定义放行
     <<: *Local
     path: ./etc/自定义规则.list
@@ -520,6 +526,8 @@ rules:
   - DST-PORT,853,DNS连接
   - RULE-SET,动态直连,🌐 本机·本地直连
   - RULE-SET,动态代理,总模式
+  - RULE-SET,永久直连,🌐 本机·本地直连
+  - RULE-SET,永久代理,总模式
   - RULE-SET,自定义规则,特殊地址
   - RULE-SET,WebRTC_端/域,WebRTC
   - RULE-SET,No-ads-all_域,广告拦截

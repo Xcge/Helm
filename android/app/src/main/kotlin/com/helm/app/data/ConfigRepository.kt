@@ -14,6 +14,7 @@ import com.helm.app.core.proto.ConfigSubSetParams
 import com.helm.app.core.proto.ConfigTarget
 import com.helm.app.core.proto.ConfigTxApplyParams
 import com.helm.app.core.proto.ConfigTxApplyResult
+import com.helm.app.core.proto.CoreState
 import com.helm.app.core.proto.FirewallPhase
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -34,10 +35,24 @@ data class NetworkPolicySettings(
     val blacklistWifiMacs: List<String> = emptyList(),
     val whitelistWifiMacs: List<String> = emptyList(),
     val enableApProxy: Boolean = true,
+    val enableUsbProxy: Boolean = true,
+    val enableBtProxy: Boolean = false,
     val tetherOffload: Boolean = false,
     val apBypassDns: String = "223.5.5.5",
     val bypassIkeNatt: Boolean = false,
-)
+) {
+    /** 更新三个独立共享代理开关并联动计算硬件卸载：`!(ap || usb || bt)`。 */
+    fun withShareToggles(
+        ap: Boolean = enableApProxy,
+        usb: Boolean = enableUsbProxy,
+        bt: Boolean = enableBtProxy,
+    ): NetworkPolicySettings = copy(
+        enableApProxy = ap,
+        enableUsbProxy = usb,
+        enableBtProxy = bt,
+        tetherOffload = !(ap || usb || bt),
+    )
+}
 
 /** Mihomo 规则集提供者摘要。 */
 data class RuleProviderUi(
@@ -80,6 +95,16 @@ class ConfigRepository(
     suspend fun rollback(target: ConfigTarget, snapshotId: String?): ConfigRollbackResult =
         rpcClient.rollbackConfig(target, snapshotId)
 
+    /** 若防火墙或代理核心正在运行，则触发 `firewall.renew` 让新的 `helmd.toml` 立即生效。 */
+    suspend fun renewFirewallIfRunning(): Boolean {
+        val status = runSuspendCatching { rpcClient.getStatus() }.getOrNull() ?: return false
+        if (status.firewallPhase == FirewallPhase.READY || status.coreState == CoreState.RUNNING) {
+            rpcClient.firewallAction("renew")
+            return true
+        }
+        return false
+    }
+
     suspend fun getSubBlock(): ConfigSubGetResult = rpcClient.getSubBlock()
 
     suspend fun setSubBlock(
@@ -100,6 +125,9 @@ class ConfigRepository(
     suspend fun loadNetworkPolicySettings(): NetworkPolicySettings {
         val cfg = rpcClient.getConfig(ConfigTarget.HELMD)
         val t = cfg.content
+        val enableApProxy = HelmdTomlPatcher.readValue(t, "hotspot", "enable_ap_proxy") != "false"
+        val enableUsbProxy = HelmdTomlPatcher.readValue(t, "hotspot", "enable_usb_proxy") != "false"
+        val enableBtProxy = HelmdTomlPatcher.readValue(t, "hotspot", "enable_bt_proxy") == "true"
         return NetworkPolicySettings(
             sha256 = cfg.sha256,
             wifiControlEnable = HelmdTomlPatcher.readValue(t, "network_control", "enable") == "true",
@@ -113,8 +141,10 @@ class ConfigRepository(
             whitelistWifiSsids = HelmdTomlPatcher.readStringArray(t, "network_control", "whitelist_wifi_ssids"),
             blacklistWifiMacs = HelmdTomlPatcher.readStringArray(t, "network_control", "blacklist_wifi_macs"),
             whitelistWifiMacs = HelmdTomlPatcher.readStringArray(t, "network_control", "whitelist_wifi_macs"),
-            enableApProxy = HelmdTomlPatcher.readValue(t, "hotspot", "enable_ap_proxy") != "false",
-            tetherOffload = HelmdTomlPatcher.readValue(t, "hotspot", "tether_offload") == "true",
+            enableApProxy = enableApProxy,
+            enableUsbProxy = enableUsbProxy,
+            enableBtProxy = enableBtProxy,
+            tetherOffload = !(enableApProxy || enableUsbProxy || enableBtProxy),
             apBypassDns = HelmdTomlPatcher.readValue(t, "hotspot", "ap_bypass_dns") ?: "223.5.5.5",
             bypassIkeNatt = HelmdTomlPatcher.readValue(t, "routing", "bypass_ike_natt") == "true",
         )
@@ -138,8 +168,11 @@ class ConfigRepository(
             add(Triple("network_control", "whitelist_wifi_ssids", HelmdTomlPatcher.formatStringArray(settings.whitelistWifiSsids)))
             add(Triple("network_control", "blacklist_wifi_macs", HelmdTomlPatcher.formatStringArray(settings.blacklistWifiMacs)))
             add(Triple("network_control", "whitelist_wifi_macs", HelmdTomlPatcher.formatStringArray(settings.whitelistWifiMacs)))
+            val effectiveTetherOffload = !(settings.enableApProxy || settings.enableUsbProxy || settings.enableBtProxy)
             add(Triple("hotspot", "enable_ap_proxy", settings.enableApProxy.toString()))
-            add(Triple("hotspot", "tether_offload", settings.tetherOffload.toString()))
+            add(Triple("hotspot", "enable_usb_proxy", settings.enableUsbProxy.toString()))
+            add(Triple("hotspot", "enable_bt_proxy", settings.enableBtProxy.toString()))
+            add(Triple("hotspot", "tether_offload", effectiveTetherOffload.toString()))
             val dnsTrimmed = settings.apBypassDns.trim()
             if (dnsTrimmed.isNotEmpty()) {
                 add(Triple("hotspot", "ap_bypass_dns", HelmdTomlPatcher.formatString(dnsTrimmed)))

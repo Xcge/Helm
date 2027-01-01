@@ -666,6 +666,25 @@ pub struct DynamicRuleResetResult {
     pub closed_conns: u32,
 }
 
+/// `rules.dynamic_promote` 请求参数（将单条临时变更升级为永久规则）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicRulePromoteParams {
+    pub record_id: String,
+    #[serde(default = "default_true")]
+    pub close_matching_conns: bool,
+}
+
+/// `rules.dynamic_promote` 返回结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicRulePromoteResult {
+    pub promoted_id: String,
+    pub rule_line: String,
+    pub action: DynamicRuleAction,
+    pub target_file: String,
+    pub reloaded: bool,
+    pub closed_conns: u32,
+}
+
 /// `firewall.repair` 返回的巡检与自愈结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallRepairResult {
@@ -854,6 +873,24 @@ mod tests {
         let list_back: DynamicRuleListResult =
             serde_json::from_str(&serde_json::to_string(&list_res).unwrap()).unwrap();
         assert_eq!(list_back, list_res);
+
+        let promote_req: DynamicRulePromoteParams = serde_json::from_value(json!({
+            "record_id": "dr_1_0001"
+        }))
+        .expect("DynamicRulePromoteParams 应兼容省略 close_matching_conns");
+        assert!(promote_req.close_matching_conns);
+
+        let promote_res = DynamicRulePromoteResult {
+            promoted_id: "dr_1_0001".to_string(),
+            rule_line: "DOMAIN,edith.xiaohongshu.com".to_string(),
+            action: DynamicRuleAction::Direct,
+            target_file: "permanent_direct.list".to_string(),
+            reloaded: true,
+            closed_conns: 2,
+        };
+        let promote_back: DynamicRulePromoteResult =
+            serde_json::from_str(&serde_json::to_string(&promote_res).unwrap()).unwrap();
+        assert_eq!(promote_back, promote_res);
 
         let neighbors = NetworkNeighborsResult {
             entries: vec![NeighborEntry {

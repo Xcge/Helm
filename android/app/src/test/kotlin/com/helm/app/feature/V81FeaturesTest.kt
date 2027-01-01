@@ -274,8 +274,11 @@ class V81FeaturesTest {
             localIps = localIps,
         )
         assertEquals(ConnectionSourceKind.EXTERNAL_DEVICE, hotspotConn.source.kind)
-        assertTrue(hotspotConn.source.label.contains("192.168.43.88"))
-        assertTrue(hotspotConn.source.label.contains("E4:9A"))
+        assertEquals("热点设备 · E4:9A", hotspotConn.source.label)
+        assertEquals("aa:bb:cc:dd:e4:9a", hotspotConn.source.mac)
+        assertEquals("192.168.43.88", hotspotConn.source.deviceIpv4)
+        assertTrue(hotspotConn.source.subLabel.orEmpty().contains("192.168.43.88"))
+        assertTrue(hotspotConn.source.subLabel.orEmpty().contains("ap0"))
         assertTrue(hotspotConn.isDirect)
         assertEquals("xiaomi.com", hotspotConn.rootDomainTarget)
 
@@ -299,6 +302,98 @@ class V81FeaturesTest {
         assertEquals("系统 · dnsmasq", sysConn.source.label)
         assertEquals("sina.com.cn", sysConn.rootDomainTarget)
         assertNull(ConnectionResolver.extractRootDomain("192.168.1.1"))
+    }
+
+    @Test
+    fun connectionResolverMergesIpv6HotspotByMacCompactsFallbackAndAppliesAlias() {
+        val neighborsList = listOf(
+            NeighborEntry("10.30.49.166", "f6:90:33:3d:5b:55", "wlan2", "REACHABLE"),
+            NeighborEntry("2408:8463:6100:124e:90c9:5515:5065:8dd9", "f6:90:33:3d:5b:55", "wlan2", "REACHABLE"),
+            NeighborEntry("fe80::14e1:775f:6bac:6707", "f6:90:33:3d:5b:55", "wlan2", "STALE"),
+        )
+        val neighborsByIp = ConnectionResolver.indexNeighborsByIp(neighborsList)
+        val ipv4ByMac = ConnectionResolver.buildIpv4ByMac(neighborsList)
+        val localIps = setOf("127.0.0.1", "10.30.49.192")
+
+        // 同 MAC 的长 IPv6 连接：主标题简洁归并，且自动关联到同设备 IPv4
+        val v6Conn = ConnectionResolver.resolve(
+            item = MihomoConnectionItem(
+                id = "v6-1",
+                metadata = MihomoConnectionMetadata(
+                    host = "api.github.com",
+                    destinationIP = "140.82.114.6",
+                    destinationPort = "443",
+                    sourceIP = "2408:8463:6100:124e:90c9:5515:5065:8dd9",
+                ),
+            ),
+            appLabelMap = emptyMap(),
+            neighborsByIp = neighborsByIp,
+            localIps = localIps,
+            ipv4ByMac = ipv4ByMac,
+        )
+        assertEquals(ConnectionSourceKind.EXTERNAL_DEVICE, v6Conn.source.kind)
+        assertEquals("热点设备 · 5B:55", v6Conn.source.label)
+        assertFalse(v6Conn.source.label.contains("2408:8463"))
+        assertEquals("f6:90:33:3d:5b:55", v6Conn.source.mac)
+        assertEquals("wlan2", v6Conn.source.iface)
+        assertEquals("10.30.49.166", v6Conn.source.deviceIpv4)
+
+        // 未命中邻居表时的长 IPv6 兜底：紧凑缩略不顶爆主标题
+        val unknownV6Conn = ConnectionResolver.resolve(
+            item = MihomoConnectionItem(
+                id = "v6-miss",
+                metadata = MihomoConnectionMetadata(
+                    host = "example.com",
+                    destinationIP = "93.184.216.34",
+                    destinationPort = "443",
+                    sourceIP = "2408:8463:6100:124e:90c9:5515:5065:8dd9",
+                ),
+            ),
+            appLabelMap = emptyMap(),
+            neighborsByIp = emptyMap(),
+            localIps = localIps,
+        )
+        assertEquals(ConnectionSourceKind.EXTERNAL_DEVICE, unknownV6Conn.source.kind)
+        assertEquals("热点设备 · IPv6 (..8dd9)", unknownV6Conn.source.label)
+
+        // 按 MAC 绑定备注名后，同 MAC 的 IPv4 和 IPv6 连接全部优先显示备注名
+        val aliases = mapOf("f6:90:33:3d:5b:55" to "MacBook Air")
+        val aliasedV4 = ConnectionResolver.resolve(
+            item = MihomoConnectionItem(
+                id = "v4-alias",
+                metadata = MihomoConnectionMetadata(
+                    host = "apple.com",
+                    destinationIP = "17.253.144.10",
+                    destinationPort = "443",
+                    sourceIP = "10.30.49.166",
+                ),
+            ),
+            appLabelMap = emptyMap(),
+            neighborsByIp = neighborsByIp,
+            localIps = localIps,
+            deviceAliasesByMac = aliases,
+            ipv4ByMac = ipv4ByMac,
+        )
+        val aliasedV6 = ConnectionResolver.resolve(
+            item = MihomoConnectionItem(
+                id = "v6-alias",
+                metadata = MihomoConnectionMetadata(
+                    host = "apple.com",
+                    destinationIP = "17.253.144.10",
+                    destinationPort = "443",
+                    sourceIP = "fe80::14e1:775f:6bac:6707",
+                ),
+            ),
+            appLabelMap = emptyMap(),
+            neighborsByIp = neighborsByIp,
+            localIps = localIps,
+            deviceAliasesByMac = aliases,
+            ipv4ByMac = ipv4ByMac,
+        )
+        assertEquals("MacBook Air", aliasedV4.source.label)
+        assertEquals("MacBook Air", aliasedV4.source.customAlias)
+        assertEquals("MacBook Air", aliasedV6.source.label)
+        assertEquals("10.30.49.166", aliasedV6.source.deviceIpv4)
     }
 
     @Test
@@ -360,6 +455,12 @@ class V81FeaturesTest {
                     records.clear()
                     send("""{"v":1,"id":${req.id},"result":{"cleared_count":$cleared,"reloaded":true,"closed_conns":0}}""")
                 }
+                "rules.dynamic_promote" -> {
+                    val removed = records.removeAt(0)
+                    send(
+                        """{"v":1,"id":${req.id},"result":{"promoted_id":"${removed.id}","rule_line":"${removed.ruleLine}","action":"DIRECT","target_file":"permanent_direct.list","reloaded":true,"closed_conns":1}}""",
+                    )
+                }
             }
         }
 
@@ -390,7 +491,14 @@ class V81FeaturesTest {
         vm.undoDynamicRule("dr_1")
         waitUntil { vm.uiState.value.dynamicRecords.isEmpty() && vm.uiState.value.busyAction == null }
 
-        // 3. 再加一条并一键恢复全部
+        // 3. 再加一条并永久保存 -> 自动从临时变更列表移除
+        vm.switchConnectionRule(conn, DynamicRuleAction.DIRECT, DynamicRuleMatchType.DOMAIN, "edith.xiaohongshu.com")
+        waitUntil { vm.uiState.value.dynamicRecords.size == 1 && vm.uiState.value.busyAction == null }
+        val promoteId = vm.uiState.value.dynamicRecords.first().id
+        vm.promoteDynamicRule(promoteId)
+        waitUntil { vm.uiState.value.dynamicRecords.isEmpty() && vm.uiState.value.busyAction == null }
+
+        // 4. 再加一条并一键恢复全部
         vm.switchConnectionRule(conn, DynamicRuleAction.DIRECT, DynamicRuleMatchType.DOMAIN_SUFFIX, "xiaohongshu.com")
         waitUntil { vm.uiState.value.dynamicRecords.size == 1 && vm.uiState.value.busyAction == null }
         vm.confirmResetDynamicRules()
@@ -546,6 +654,28 @@ class V81FeaturesTest {
 
         val unknownOnly = state.copy(connectionFilter = ConnectionFilter.UNKNOWN)
         assertEquals(listOf("u1"), unknownOnly.filteredConnections.map { it.id })
+
+        val dnsConn = ConnectionResolver.resolve(
+            item = MihomoConnectionItem(
+                id = "d1",
+                chains = listOf("🌐 DNS_Hijack"),
+                metadata = MihomoConnectionMetadata(
+                    destinationIP = "2606:4700:4700::1111",
+                    destinationPort = "53",
+                    sourceIP = "2408:8462::10",
+                ),
+            ),
+            appLabelMap = emptyMap(),
+            neighborsByIp = emptyMap(),
+            localIps = setOf("127.0.0.1", "192.168.1.2"),
+        )
+        assertTrue(dnsConn.isDnsHijack)
+        assertFalse(dnsConn.isDirect)
+        val withDns = state.copy(
+            activeConnections = listOf(hotspotConn, unknownConn, dnsConn),
+            connectionFilter = ConnectionFilter.PROXY,
+        )
+        assertEquals(listOf("h1"), withDns.filteredConnections.map { it.id })
     }
 
     @Test

@@ -228,15 +228,26 @@ impl Default for ProxyConfig {
     }
 }
 
-/// 热点与网络共享代理配置。
+/// 热点与网络共享代理配置（Wi-Fi 热点 / USB 共享 / 蓝牙共享三开关独立控制）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotspotConfig {
+    /// Wi-Fi 热点网卡通配列表（默认 `wlan+`/`ap+`/`swlan+`/`softap+`/`p2p+`）。
     pub ap_list: Vec<String>,
+    /// USB 网络共享网卡通配列表（默认 `rndis+`/`ncm+`/`usb+`/`eth+`）。
+    pub usb_list: Vec<String>,
+    /// 蓝牙网络共享网卡通配列表（默认 `bt-pan+`/`bnep+`）。
+    pub bt_list: Vec<String>,
+    /// 是否开启 Wi-Fi 热点共享代理。
     pub enable_ap_proxy: bool,
+    /// 是否开启 USB 网络共享代理。
+    pub enable_usb_proxy: bool,
+    /// 是否开启蓝牙网络共享代理。
+    pub enable_bt_proxy: bool,
     pub ap_bypass_dns: Option<IpAddr>,
-    /// `false` = 关闭硬件/BPF offload（对应旧 `tether_offload="0"`，防止热点流量绕过 Netfilter）；
+    /// `false` = 关闭硬件/BPF offload（对应旧 `tether_offload="0"`，防止共享流量绕过 Netfilter）；
     /// `true` = 保持开启（对应 `tether_offload="1"`）。
+    /// 防火墙下发时统一以 `effective_tether_offload()`（即 `!(ap || usb || bt)`）为准。
     pub tether_offload: bool,
 }
 
@@ -244,9 +255,106 @@ impl Default for HotspotConfig {
     fn default() -> Self {
         Self {
             ap_list: default_ap_list(),
+            usb_list: default_usb_list(),
+            bt_list: default_bt_list(),
             enable_ap_proxy: true,
+            enable_usb_proxy: true,
+            enable_bt_proxy: false,
             ap_bypass_dns: Some(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))),
             tether_offload: false,
+        }
+    }
+}
+
+impl HotspotConfig {
+    /// 生效的 Wi-Fi 热点网口列表：
+    /// 自动剔除已归属 `usb_list` / `bt_list` 的条目并去重，兼容旧 `helmd.toml` 将 `rndis+`/`ncm+`/`eth+` 写在 `ap_list` 的配置。
+    pub fn effective_ap_list(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for iface in &self.ap_list {
+            let belongs_to_other =
+                self.usb_list.iter().any(|u| u == iface) || self.bt_list.iter().any(|b| b == iface);
+            if !belongs_to_other && !out.iter().any(|x| x == iface) {
+                out.push(iface.clone());
+            }
+        }
+        out
+    }
+
+    /// 生效的 USB 网络共享网口列表（保序去重）。
+    pub fn effective_usb_list(&self) -> Vec<String> {
+        dedup_ifaces(&self.usb_list)
+    }
+
+    /// 生效的蓝牙网络共享网口列表（保序去重）。
+    pub fn effective_bt_list(&self) -> Vec<String> {
+        dedup_ifaces(&self.bt_list)
+    }
+
+    /// 任一共享代理开关是否处于开启状态。
+    pub fn any_share_proxy_enabled(&self) -> bool {
+        self.enable_ap_proxy || self.enable_usb_proxy || self.enable_bt_proxy
+    }
+
+    /// 联动计算硬件卸载开关：任一共享代理开启时必须关闭硬件卸载（`false`），三者全关才恢复开启（`true`）。
+    pub fn effective_tether_offload(&self) -> bool {
+        !self.any_share_proxy_enabled()
+    }
+
+    /// 所有已开启共享代理的网卡通配并集（保序去重）。
+    pub fn proxied_share_ifaces(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.enable_ap_proxy {
+            extend_unique(&mut out, self.effective_ap_list());
+        }
+        if self.enable_usb_proxy {
+            extend_unique(&mut out, self.effective_usb_list());
+        }
+        if self.enable_bt_proxy {
+            extend_unique(&mut out, self.effective_bt_list());
+        }
+        out
+    }
+
+    /// 所有未开启共享代理（需直连旁路 DNS）的网卡通配并集（保序去重）。
+    pub fn bypassed_share_ifaces(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.enable_ap_proxy {
+            extend_unique(&mut out, self.effective_ap_list());
+        }
+        if !self.enable_usb_proxy {
+            extend_unique(&mut out, self.effective_usb_list());
+        }
+        if !self.enable_bt_proxy {
+            extend_unique(&mut out, self.effective_bt_list());
+        }
+        out
+    }
+
+    /// 全部三类共享网卡通配并集（用于 IPv6 禁用/恢复保护与清理）。
+    pub fn all_share_ifaces(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        extend_unique(&mut out, self.effective_ap_list());
+        extend_unique(&mut out, self.effective_usb_list());
+        extend_unique(&mut out, self.effective_bt_list());
+        out
+    }
+}
+
+fn dedup_ifaces(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.iter().any(|x| x == item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn extend_unique(dst: &mut Vec<String>, src: Vec<String>) {
+    for item in src {
+        if !dst.iter().any(|x| x == &item) {
+            dst.push(item);
         }
     }
 }
@@ -457,6 +565,12 @@ impl HelmdConfig {
         for iface in &self.hotspot.ap_list {
             validate_safe_token("hotspot.ap_list", iface, true)?;
         }
+        for iface in &self.hotspot.usb_list {
+            validate_safe_token("hotspot.usb_list", iface, true)?;
+        }
+        for iface in &self.hotspot.bt_list {
+            validate_safe_token("hotspot.bt_list", iface, true)?;
+        }
         for iface in &self.routing.ignore_out_list {
             validate_safe_token("routing.ignore_out_list", iface, true)?;
         }
@@ -549,10 +663,11 @@ impl HelmdConfig {
             });
         }
 
-        if !self.hotspot.enable_ap_proxy && self.hotspot.ap_bypass_dns.is_none() {
+        if !self.hotspot.bypassed_share_ifaces().is_empty() && self.hotspot.ap_bypass_dns.is_none()
+        {
             warnings.push(ConfigWarning {
                 code: "W_AP_BYPASS_NO_DNS".to_string(),
-                message: "热点直连模式未配置 `ap_bypass_dns`，热点客户端需自行配置可用 DNS"
+                message: "存在共享直连网口但未配置 `ap_bypass_dns`，客户端需自行配置可用 DNS"
                     .to_string(),
             });
         }
@@ -601,14 +716,28 @@ pub fn default_intranet_v6() -> Vec<Ipv6Net> {
     .collect()
 }
 
-/// 默认热点/共享网卡通配清单（含 `swlan+` 与 `softap+`）。
+/// 默认 Wi-Fi 热点网卡通配清单（含 `swlan+` 与 `softap+`）。
 pub fn default_ap_list() -> Vec<String> {
-    [
-        "wlan+", "ap+", "rndis+", "ncm+", "eth+", "p2p+", "swlan+", "softap+",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
+    ["wlan+", "ap+", "swlan+", "softap+", "p2p+"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// 默认 USB 网络共享网卡通配清单（RNDIS / NCM / USB / 以太网）。
+pub fn default_usb_list() -> Vec<String> {
+    ["rndis+", "ncm+", "usb+", "eth+"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// 默认蓝牙网络共享网卡通配清单（BT-PAN / BNEP）。
+pub fn default_bt_list() -> Vec<String> {
+    ["bt-pan+", "bnep+"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 fn validate_user_group(raw: &str) -> Result<(), ConfigValidationError> {
@@ -841,6 +970,90 @@ mihomo_dns_forward = true
             traversal.validate(),
             Err(ConfigValidationError::InvalidFieldValue {
                 field: "core.meow_bin_path",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn hotspot_three_share_switches_compat_and_tether_offload_linkage() {
+        // 默认配置：Wi-Fi 热点开、USB 共享开、蓝牙共享关
+        let cfg = HelmdConfig::default();
+        assert_eq!(
+            cfg.hotspot.ap_list,
+            vec!["wlan+", "ap+", "swlan+", "softap+", "p2p+"]
+        );
+        assert_eq!(cfg.hotspot.usb_list, vec!["rndis+", "ncm+", "usb+", "eth+"]);
+        assert_eq!(cfg.hotspot.bt_list, vec!["bt-pan+", "bnep+"]);
+        assert!(cfg.hotspot.enable_ap_proxy);
+        assert!(cfg.hotspot.enable_usb_proxy);
+        assert!(!cfg.hotspot.enable_bt_proxy);
+        assert!(!cfg.hotspot.effective_tether_offload());
+
+        // 兼容旧 helmd.toml（仅含旧 ap_list 且无 usb_list/bt_list/enable_usb_proxy/enable_bt_proxy）
+        let legacy_toml = r#"
+[hotspot]
+ap_list = ["wlan+", "ap+", "rndis+", "ncm+", "eth+", "p2p+", "swlan+", "softap+"]
+enable_ap_proxy = true
+tether_offload = false
+ap_bypass_dns = "223.5.5.5"
+"#;
+        let (mut parsed, warnings) =
+            HelmdConfig::from_toml_str(legacy_toml).expect("旧版 hotspot 配置应兼容解析");
+        assert!(warnings.is_empty());
+        assert!(parsed.hotspot.enable_ap_proxy);
+        assert!(parsed.hotspot.enable_usb_proxy);
+        assert!(!parsed.hotspot.enable_bt_proxy);
+        // effective_ap_list 自动剔除已归入 usb_list 的 rndis+/ncm+/eth+
+        assert_eq!(
+            parsed.hotspot.effective_ap_list(),
+            vec!["wlan+", "ap+", "p2p+", "swlan+", "softap+"]
+        );
+
+        // 关闭 USB 开关时，即使旧 ap_list 仍含 rndis+，USB 接口也不会被归入代理列表
+        parsed.hotspot.enable_usb_proxy = false;
+        let proxied = parsed.hotspot.proxied_share_ifaces();
+        assert!(proxied.contains(&"wlan+".to_string()));
+        assert!(!proxied.contains(&"rndis+".to_string()));
+        assert!(!proxied.contains(&"usb+".to_string()));
+        let bypassed = parsed.hotspot.bypassed_share_ifaces();
+        assert!(bypassed.contains(&"rndis+".to_string()));
+        assert!(bypassed.contains(&"usb+".to_string()));
+        assert!(bypassed.contains(&"bt-pan+".to_string()));
+        assert!(!parsed.hotspot.effective_tether_offload());
+
+        // 枚举全部 8 种开关组合，验证 effective_tether_offload == !(ap || usb || bt)
+        for ap in [false, true] {
+            for usb in [false, true] {
+                for bt in [false, true] {
+                    parsed.hotspot.enable_ap_proxy = ap;
+                    parsed.hotspot.enable_usb_proxy = usb;
+                    parsed.hotspot.enable_bt_proxy = bt;
+                    assert_eq!(
+                        parsed.hotspot.effective_tether_offload(),
+                        !(ap || usb || bt),
+                        "ap={ap}, usb={usb}, bt={bt} 联动计算错误"
+                    );
+                }
+            }
+        }
+
+        // 非法 usb_list / bt_list token 应被拒绝
+        let mut bad_usb = HelmdConfig::default();
+        bad_usb.hotspot.usb_list = vec!["rndis+;id".to_string()];
+        assert!(matches!(
+            bad_usb.validate(),
+            Err(ConfigValidationError::InvalidFieldValue {
+                field: "hotspot.usb_list",
+                ..
+            })
+        ));
+        let mut bad_bt = HelmdConfig::default();
+        bad_bt.hotspot.bt_list = vec!["bt pan".to_string()];
+        assert!(matches!(
+            bad_bt.validate(),
+            Err(ConfigValidationError::InvalidFieldValue {
+                field: "hotspot.bt_list",
                 ..
             })
         ));

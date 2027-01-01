@@ -17,6 +17,10 @@ pub const AUTO_INNER_MARKER: &str = "# helm-auto-inner";
 pub const DYNAMIC_DIRECT_PROVIDER: &str = "动态直连";
 /// 动态代理规则集名称。
 pub const DYNAMIC_PROXY_PROVIDER: &str = "动态代理";
+/// 永久直连规则集名称（U4 永久保存）。
+pub const PERMANENT_DIRECT_PROVIDER: &str = "永久直连";
+/// 永久代理规则集名称（U4 永久保存）。
+pub const PERMANENT_PROXY_PROVIDER: &str = "永久代理";
 
 const MAX_ANCHOR_DEPTH: usize = 4;
 
@@ -149,28 +153,39 @@ pub fn normalize_clash_url_test_groups(yaml: &str) -> ClashNormalizeOutcome {
     }
 }
 
-/// 幂等补齐 `rule-providers` 中的「动态直连 / 动态代理」与 `rules` 顶部的对应 `RULE-SET` 条目。
+/// 幂等补齐 `rule-providers` 中的「动态直连 / 动态代理 / 永久直连 / 永久代理」与 `rules` 顶部的对应 `RULE-SET` 条目。
 pub fn ensure_dynamic_rules_in_clash_yaml(yaml: &str) -> ClashNormalizeOutcome {
     let eol = detect_eol(yaml);
     let ends_with_newline = yaml.ends_with('\n');
     let mut lines: Vec<String> = yaml.lines().map(str::to_string).collect();
     let mut changed = false;
 
-    // 1. 检查并补齐 rule-providers 中的 动态直连 / 动态代理
-    let (has_direct_provider, has_proxy_provider) = {
+    // 1. 检查并补齐 rule-providers 中的 动态直连 / 动态代理 / 永久直连 / 永久代理
+    let (
+        has_direct_provider,
+        has_proxy_provider,
+        has_perm_direct_provider,
+        has_perm_proxy_provider,
+    ) = {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         if let Some((start, end)) = find_top_level_section(&refs, "rule-providers") {
             let block = &refs[start + 1..end];
             (
                 section_has_mapping_key(block, DYNAMIC_DIRECT_PROVIDER),
                 section_has_mapping_key(block, DYNAMIC_PROXY_PROVIDER),
+                section_has_mapping_key(block, PERMANENT_DIRECT_PROVIDER),
+                section_has_mapping_key(block, PERMANENT_PROXY_PROVIDER),
             )
         } else {
-            (false, false)
+            (false, false, false, false)
         }
     };
 
-    if !has_direct_provider || !has_proxy_provider {
+    if !has_direct_provider
+        || !has_proxy_provider
+        || !has_perm_direct_provider
+        || !has_perm_proxy_provider
+    {
         let mut to_insert = Vec::new();
         if !has_direct_provider {
             to_insert.extend([
@@ -190,6 +205,24 @@ pub fn ensure_dynamic_rules_in_clash_yaml(yaml: &str) -> ClashNormalizeOutcome {
                 "    path: ./etc/dynamic_proxy.list".to_string(),
             ]);
         }
+        if !has_perm_direct_provider {
+            to_insert.extend([
+                format!("  {PERMANENT_DIRECT_PROVIDER}:"),
+                "    type: file".to_string(),
+                "    behavior: classical".to_string(),
+                "    format: text".to_string(),
+                "    path: ./etc/permanent_direct.list".to_string(),
+            ]);
+        }
+        if !has_perm_proxy_provider {
+            to_insert.extend([
+                format!("  {PERMANENT_PROXY_PROVIDER}:"),
+                "    type: file".to_string(),
+                "    behavior: classical".to_string(),
+                "    format: text".to_string(),
+                "    path: ./etc/permanent_proxy.list".to_string(),
+            ]);
+        }
 
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         if let Some((rp_start, _rp_end)) = find_top_level_section(&refs, "rule-providers") {
@@ -207,7 +240,7 @@ pub fn ensure_dynamic_rules_in_clash_yaml(yaml: &str) -> ClashNormalizeOutcome {
         changed = true;
     }
 
-    // 2. 检查并补齐 rules 顶部的 RULE-SET,动态直连 / RULE-SET,动态代理
+    // 2. 检查并补齐 rules 顶部的 动态直连 / 动态代理 与 永久直连 / 永久代理（分层优先：动态 > 永久 > 自定义）
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     if let Some((rules_start, rules_end)) = find_top_level_section(&refs, "rules") {
         let rules_block = &refs[rules_start + 1..rules_end];
@@ -217,42 +250,92 @@ pub fn ensure_dynamic_rules_in_clash_yaml(yaml: &str) -> ClashNormalizeOutcome {
         let has_proxy_rule = rules_block
             .iter()
             .any(|l| rule_line_matches_provider(l, DYNAMIC_PROXY_PROVIDER));
+        let has_perm_direct_rule = rules_block
+            .iter()
+            .any(|l| rule_line_matches_provider(l, PERMANENT_DIRECT_PROVIDER));
+        let has_perm_proxy_rule = rules_block
+            .iter()
+            .any(|l| rule_line_matches_provider(l, PERMANENT_PROXY_PROVIDER));
 
-        if !has_direct_rule || !has_proxy_rule {
+        if !has_direct_rule || !has_proxy_rule || !has_perm_direct_rule || !has_perm_proxy_rule {
             let direct_target = infer_direct_target(&refs);
             let proxy_target = infer_primary_proxy_target(&refs);
             let indent = detect_rules_indent(rules_block);
 
-            // 插入位置：跳过顶部注释/空行以及紧跟顶部的 DNS 劫持/DoT 规则（DST-PORT,53 / 853）
-            let mut rel_pos = 0usize;
-            while rel_pos < rules_block.len() {
-                let trimmed = rules_block[rel_pos].trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    rel_pos += 1;
-                    continue;
-                }
-                if is_top_dns_rule(trimmed) {
-                    rel_pos += 1;
+            // 定位顶部 DNS 规则之后的位置（动态规则锚点）
+            let mut dyn_rel_pos = 0usize;
+            while dyn_rel_pos < rules_block.len() {
+                let trimmed = rules_block[dyn_rel_pos].trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || is_top_dns_rule(trimmed) {
+                    dyn_rel_pos += 1;
                     continue;
                 }
                 break;
             }
 
-            let mut to_insert = Vec::new();
+            let mut dyn_insert = Vec::new();
             if !has_direct_rule {
-                to_insert.push(format!(
+                dyn_insert.push(format!(
                     "{indent}- RULE-SET,{DYNAMIC_DIRECT_PROVIDER},{direct_target}"
                 ));
             }
             if !has_proxy_rule {
-                to_insert.push(format!(
+                dyn_insert.push(format!(
                     "{indent}- RULE-SET,{DYNAMIC_PROXY_PROVIDER},{proxy_target}"
                 ));
             }
+            if !dyn_insert.is_empty() {
+                let insert_at = rules_start + 1 + dyn_rel_pos;
+                lines.splice(insert_at..insert_at, dyn_insert);
+                changed = true;
+            }
 
-            let insert_at = rules_start + 1 + rel_pos;
-            lines.splice(insert_at..insert_at, to_insert);
-            changed = true;
+            // 重新定位永久规则插入点：紧跟所有动态规则之后、自定义规则之前
+            if !has_perm_direct_rule || !has_perm_proxy_rule {
+                let refs_after: Vec<&str> = lines.iter().map(String::as_str).collect();
+                if let Some((rs2, re2)) = find_top_level_section(&refs_after, "rules") {
+                    let block2 = &refs_after[rs2 + 1..re2];
+                    let mut perm_rel_pos = 0usize;
+                    let mut last_dyn_idx: Option<usize> = None;
+                    for (idx, line) in block2.iter().enumerate() {
+                        if rule_line_matches_provider(line, DYNAMIC_DIRECT_PROVIDER)
+                            || rule_line_matches_provider(line, DYNAMIC_PROXY_PROVIDER)
+                        {
+                            last_dyn_idx = Some(idx);
+                        }
+                    }
+                    if let Some(last_idx) = last_dyn_idx {
+                        perm_rel_pos = last_idx + 1;
+                    } else {
+                        while perm_rel_pos < block2.len() {
+                            let trimmed = block2[perm_rel_pos].trim();
+                            if trimmed.is_empty()
+                                || trimmed.starts_with('#')
+                                || is_top_dns_rule(trimmed)
+                            {
+                                perm_rel_pos += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+
+                    let mut perm_insert = Vec::new();
+                    if !has_perm_direct_rule {
+                        perm_insert.push(format!(
+                            "{indent}- RULE-SET,{PERMANENT_DIRECT_PROVIDER},{direct_target}"
+                        ));
+                    }
+                    if !has_perm_proxy_rule {
+                        perm_insert.push(format!(
+                            "{indent}- RULE-SET,{PERMANENT_PROXY_PROVIDER},{proxy_target}"
+                        ));
+                    }
+                    let insert_at = rs2 + 1 + perm_rel_pos;
+                    lines.splice(insert_at..insert_at, perm_insert);
+                    changed = true;
+                }
+            }
         }
     }
 
@@ -275,6 +358,141 @@ pub fn ensure_dynamic_rules_in_clash_yaml(yaml: &str) -> ClashNormalizeOutcome {
         wrapped_groups: Vec::new(),
         dynamic_rules_injected: true,
         warnings: Vec::new(),
+    }
+}
+
+/// 无损行级同步 `clash/config.yaml` 中顶层 `tun:` 区块的 `enable` 与 `device` 字段。
+///
+/// 返回 `(新 yaml, 是否发生变化)`；严格幂等，绝不重序列化整份 YAML，完整保留注释、订阅块与个人规则。
+pub fn sync_tun_in_clash_yaml(yaml: &str, enable: bool, device: &str) -> (String, bool) {
+    let eol = detect_eol(yaml);
+    let ends_with_newline = yaml.ends_with('\n');
+    let mut lines: Vec<String> = yaml.lines().map(str::to_string).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let enable_str = if enable { "true" } else { "false" };
+    let device_trimmed = device.trim();
+
+    if let Some((tun_start, tun_end)) = find_top_level_section(&refs, "tun") {
+        let mut changed = false;
+        let mut enable_idx: Option<usize> = None;
+        let mut device_idx: Option<usize> = None;
+        let mut child_indent: Option<usize> = None;
+
+        for (idx, line) in lines.iter().enumerate().take(tun_end).skip(tun_start + 1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = leading_spaces(line);
+            if indent == 0 {
+                break;
+            }
+            let base = *child_indent.get_or_insert(indent);
+            if indent != base {
+                continue;
+            }
+            if let Some((k, _)) = trimmed.split_once(':') {
+                let key = k.trim();
+                if key == "enable" && enable_idx.is_none() {
+                    enable_idx = Some(idx);
+                } else if key == "device" && device_idx.is_none() {
+                    device_idx = Some(idx);
+                }
+            }
+        }
+
+        let indent_str = " ".repeat(child_indent.unwrap_or(2));
+
+        if let Some(idx) = enable_idx {
+            let cur_val = extract_scalar_value(&lines[idx]).unwrap_or_default();
+            if !cur_val.eq_ignore_ascii_case(enable_str) {
+                let comment = extract_trailing_comment(&lines[idx]);
+                lines[idx] = format!("{indent_str}enable: {enable_str}{comment}");
+                changed = true;
+            }
+        } else {
+            lines.insert(tun_start + 1, format!("{indent_str}enable: {enable_str}"));
+            if let Some(ref mut d_idx) = device_idx {
+                *d_idx += 1;
+            }
+            changed = true;
+        }
+
+        if enable && !device_trimmed.is_empty() {
+            if let Some(idx) = device_idx {
+                let cur_val = extract_scalar_value(&lines[idx]).unwrap_or_default();
+                if cur_val != device_trimmed {
+                    let comment = extract_trailing_comment(&lines[idx]);
+                    lines[idx] = format!(
+                        "{indent_str}device: {}{comment}",
+                        format_yaml_scalar(device_trimmed)
+                    );
+                    changed = true;
+                }
+            } else {
+                let insert_at = enable_idx.map(|i| i + 1).unwrap_or(tun_start + 2);
+                lines.insert(
+                    insert_at,
+                    format!("{indent_str}device: {}", format_yaml_scalar(device_trimmed)),
+                );
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return (yaml.to_string(), false);
+        }
+
+        let mut rendered = lines.join(eol);
+        if ends_with_newline {
+            rendered.push_str(eol);
+        }
+        return (rendered, true);
+    }
+
+    // 原始配置无 `tun:` 节：关闭时无需修改；开启时插入最小化 `tun:` 节
+    if !enable {
+        return (yaml.to_string(), false);
+    }
+
+    let dev = if device_trimmed.is_empty() {
+        "Meta"
+    } else {
+        device_trimmed
+    };
+    let tun_block = vec![
+        "tun:".to_string(),
+        "  enable: true".to_string(),
+        format!("  device: {}", format_yaml_scalar(dev)),
+        "  stack: gvisor".to_string(),
+        "  dns-hijack:".to_string(),
+        "    - any:53".to_string(),
+        "    - tcp://any:53".to_string(),
+        "  auto-route: true".to_string(),
+        "  auto-redirect: false".to_string(),
+        "  auto-detect-interface: true".to_string(),
+    ];
+
+    if let Some((dns_start, _)) = find_top_level_section(&refs, "dns") {
+        lines.splice(dns_start..dns_start, tun_block);
+    } else {
+        lines.extend(tun_block);
+    }
+
+    let mut rendered = lines.join(eol);
+    if ends_with_newline || yaml.is_empty() {
+        rendered.push_str(eol);
+    }
+    (rendered, true)
+}
+
+fn extract_trailing_comment(line: &str) -> String {
+    let prefix = strip_inline_comment(line);
+    if prefix.len() < line.len() {
+        let trimmed_prefix_end = prefix.trim_end().len();
+        line[trimmed_prefix_end..].to_string()
+    } else {
+        String::new()
     }
 }
 
@@ -1109,15 +1327,114 @@ proxy-groups:
 rules:
   - RULE-SET,动态直连,DIRECT
   - RULE-SET,动态代理,DIRECT
+  - RULE-SET,永久直连,DIRECT
+  - RULE-SET,永久代理,DIRECT
 rule-providers:
   动态直连:
     type: file
   动态代理:
+    type: file
+  永久直连:
+    type: file
+  永久代理:
     type: file
 ";
         let out = normalize_clash_config(tricky);
         assert!(out.wrapped_groups.is_empty());
         assert_eq!(out.warnings.len(), 2);
         assert_eq!(out.yaml, tricky);
+    }
+
+    #[test]
+    fn injects_permanent_rules_after_dynamic_and_before_custom() {
+        let existing_dyn = "\
+proxy-groups:
+  - name: 总模式
+    type: select
+    proxies:
+      - DIRECT
+rule-providers:
+  动态直连:
+    path: ./etc/dynamic_direct.list
+  动态代理:
+    path: ./etc/dynamic_proxy.list
+  自定义规则:
+    path: ./etc/自定义规则.list
+rules:
+  - DST-PORT,53,🌐 DNS_Hijack
+  - RULE-SET,动态直连,🌐 本机·本地直连
+  - RULE-SET,动态代理,总模式
+  - RULE-SET,自定义规则,特殊地址
+";
+        let once = ensure_dynamic_rules_in_clash_yaml(existing_dyn);
+        assert!(once.dynamic_rules_injected);
+        assert!(once.yaml.contains("永久直连:"));
+        assert!(once.yaml.contains("path: ./etc/permanent_direct.list"));
+        assert!(once.yaml.contains("永久代理:"));
+        assert!(once.yaml.contains("path: ./etc/permanent_proxy.list"));
+        let dyn_proxy_pos = once.yaml.find("- RULE-SET,动态代理,总模式").unwrap();
+        let perm_direct_pos = once
+            .yaml
+            .find("- RULE-SET,永久直连,🌐 本机·本地直连")
+            .unwrap();
+        let perm_proxy_pos = once.yaml.find("- RULE-SET,永久代理,总模式").unwrap();
+        let custom_pos = once.yaml.find("- RULE-SET,自定义规则,特殊地址").unwrap();
+        assert!(dyn_proxy_pos < perm_direct_pos);
+        assert!(perm_direct_pos < perm_proxy_pos);
+        assert!(perm_proxy_pos < custom_pos);
+
+        let twice = ensure_dynamic_rules_in_clash_yaml(&once.yaml);
+        assert!(!twice.dynamic_rules_injected);
+        assert_eq!(twice.yaml, once.yaml);
+    }
+
+    #[test]
+    fn sync_tun_in_clash_yaml_toggles_updates_device_and_is_idempotent() {
+        let base = "\
+mixed-port: 7890
+tun:
+  enable: false # 默认关闭
+  device: Meta
+  stack: gvisor
+dns:
+  enable: true
+";
+        // 1. 启用并保持 device 一致
+        let (enabled, changed1) = sync_tun_in_clash_yaml(base, true, "Meta");
+        assert!(changed1);
+        assert!(enabled.contains("  enable: true # 默认关闭"));
+        assert!(enabled.contains("  device: Meta"));
+
+        // 幂等
+        let (enabled2, changed2) = sync_tun_in_clash_yaml(&enabled, true, "Meta");
+        assert!(!changed2);
+        assert_eq!(enabled2, enabled);
+
+        // 2. 更换 device 名称
+        let (renamed, changed_dev) = sync_tun_in_clash_yaml(&enabled, true, "HelmTun");
+        assert!(changed_dev);
+        assert!(renamed.contains("  device: HelmTun"));
+
+        // 3. 关闭 TUN
+        let (disabled, changed3) = sync_tun_in_clash_yaml(&enabled, false, "Meta");
+        assert!(changed3);
+        assert!(disabled.contains("  enable: false # 默认关闭"));
+        let (disabled2, changed4) = sync_tun_in_clash_yaml(&disabled, false, "Meta");
+        assert!(!changed4);
+        assert_eq!(disabled2, disabled);
+
+        // 4. 原配置无 tun 节：关闭不变，开启最小化注入
+        let no_tun = "mixed-port: 7890\ndns:\n  enable: true\n";
+        let (same, c_off) = sync_tun_in_clash_yaml(no_tun, false, "Meta");
+        assert!(!c_off);
+        assert_eq!(same, no_tun);
+
+        let (injected, c_on) = sync_tun_in_clash_yaml(no_tun, true, "Meta");
+        assert!(c_on);
+        assert!(injected.contains("tun:\n  enable: true\n  device: Meta\n"));
+        assert!(injected.find("tun:").unwrap() < injected.find("dns:").unwrap());
+        let (injected2, c_on2) = sync_tun_in_clash_yaml(&injected, true, "Meta");
+        assert!(!c_on2);
+        assert_eq!(injected2, injected);
     }
 }

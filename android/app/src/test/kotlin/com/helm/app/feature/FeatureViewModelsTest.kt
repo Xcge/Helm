@@ -187,6 +187,13 @@ class FeatureViewModelsTest {
                     """{"v":1,"id":${req.id},"result":{"proto_ver":1,"daemon_ver":"8.2.0","caps":["tx_config","mihomo_proxy","events_stream","firewall_gate","core_switch"]}}""",
                 )
                 "events.subscribe" -> send("""{"v":1,"id":${req.id},"result":{"subscribed":true}}""")
+                "status.get" -> {
+                    val cur = activeEngine.get()
+                    val ver = if (cur == "meow") "v0.34.1" else "v1.19.4"
+                    send(
+                        """{"v":1,"id":${req.id},"result":{"daemon_ver":"8.2.0","daemon_pid":100,"uptime_secs":12240,"core_state":"running","core_pid":2002,"core_rss_kb":39321,"firewall_phase":"ready","gate_state":"armed","proxy_method":"TPROXY","proxy_mode":"blacklist","ipv6_enabled":true,"wifi_bypassed":false,"manual_mode":false,"module_disabled":false,"core_engine":"$cur","core_version":"$ver"}}""",
+                    )
+                }
                 "core.engines" -> {
                     val cur = activeEngine.get()
                     send(
@@ -233,10 +240,20 @@ class FeatureViewModelsTest {
         waitUntil { diagVm.uiState.value.activeEngine == "meow" && !diagVm.uiState.value.isSwitchingCore }
         assertEquals("meow-rs", diagVm.uiState.value.activeEngineLabel)
 
-        // 切回 mihomo 无需二次确认，直接执行
+        // 切回 mihomo 同样必须先进入确认弹窗态（双向方案 D 确认）
         diagVm.requestSwitchCore("mihomo")
+        assertEquals("mihomo", diagVm.uiState.value.pendingSwitchTarget)
+        // 取消弹窗后应保持 meow 不变
+        diagVm.dismissSwitchCoreDialog()
         assertEquals(null, diagVm.uiState.value.pendingSwitchTarget)
+        assertEquals("meow", diagVm.uiState.value.activeEngine)
+        // 再次发起切回并确认后应切回 mihomo
+        diagVm.requestSwitchCore("mihomo")
+        assertEquals("mihomo", diagVm.uiState.value.pendingSwitchTarget)
+        diagVm.confirmSwitchCore()
         waitUntil { diagVm.uiState.value.activeEngine == "mihomo" && !diagVm.uiState.value.isSwitchingCore }
+        waitUntil { diagVm.uiState.value.runtimeStatus?.coreEngine == "mihomo" }
+        assertEquals(39321L, diagVm.uiState.value.runtimeStatus?.coreRssKb)
 
         // 切换失败自动回滚应保留 mihomo 并记录回滚原因
         failNextSwitch.set(true)
@@ -250,6 +267,76 @@ class FeatureViewModelsTest {
             """{"v":1,"event":"core.rolled_back","ts_ms":1735473600123,"payload":{"kind":"core_rolled_back","from":"meow","to":"mihomo","reason":"观察期崩溃 2 次"}}""",
         )
         waitUntil { diagVm.uiState.value.lastCoreRollbackReason?.contains("观察期崩溃 2 次") == true }
+
+        client.disconnect()
+    }
+
+    @Test
+    fun networkPolicySettingsSupportsThreeShareTogglesAndTetherOffloadLinkage() = runBlocking {
+        val currentToml = AtomicReference(
+            """
+            [network_control]
+            enable = false
+
+            [hotspot]
+            ap_list = ["wlan+", "ap+", "rndis+", "ncm+", "eth+", "p2p+", "swlan+", "softap+"]
+            enable_ap_proxy = true
+            tether_offload = false
+            ap_bypass_dns = "223.5.5.5"
+
+            [routing]
+            bypass_ike_natt = false
+            """.trimIndent() + "\n",
+        )
+        val server = FakePipeServer(TransportMode.UDS_DIRECT) { req, send ->
+            when (req.method) {
+                "hello" -> send("""{"v":1,"id":${req.id},"result":{"proto_ver":1,"daemon_ver":"8.2.0","caps":["tx_config"]}}""")
+                "config.get" -> {
+                    val escaped = kotlinx.serialization.json.JsonPrimitive(currentToml.get()).toString()
+                    send("""{"v":1,"id":${req.id},"result":{"target":"helmd","content":$escaped,"sha256":"sha_share"}}""")
+                }
+                "config.tx_apply" -> {
+                    val p = HelmJson.decodeFromJsonElement(com.helm.app.core.proto.ConfigTxApplyParams.serializer(), req.params!!)
+                    currentToml.set(p.content)
+                    send("""{"v":1,"id":${req.id},"result":{"tx_id":"tx_share","status":"committed","snapshot_id":"snap_1","warnings":[]}}""")
+                }
+                "status.get" -> send(
+                    """{"v":1,"id":${req.id},"result":{"daemon_ver":"8.2.0","daemon_pid":1,"uptime_secs":10,"core_state":"stopped","firewall_phase":"stopped","gate_state":"unknown","proxy_method":"TPROXY","proxy_mode":"blacklist","ipv6_enabled":true,"wifi_bypassed":false,"manual_mode":false,"module_disabled":false}}""",
+                )
+            }
+        }
+        val client = HelmRpcClient(
+            primaryFactory = { server.openConnection() },
+            fallbackFactory = null,
+            ioDispatcher = Dispatchers.IO,
+        )
+        val repo = com.helm.app.data.ConfigRepository(client, MihomoGateway(client))
+
+        // 旧配置缺失 enable_usb_proxy / enable_bt_proxy 时，兼容默认 USB=true、BT=false
+        val initial = repo.loadNetworkPolicySettings()
+        assertTrue(initial.enableApProxy)
+        assertTrue(initial.enableUsbProxy)
+        assertFalse(initial.enableBtProxy)
+        assertFalse(initial.tetherOffload)
+
+        // 关闭热点与 USB、保持蓝牙关 -> 三者全关，tether_offload 自动恢复 true
+        val allOff = repo.saveNetworkPolicySettings(initial.withShareToggles(ap = false, usb = false, bt = false))
+        assertFalse(allOff.enableApProxy)
+        assertFalse(allOff.enableUsbProxy)
+        assertFalse(allOff.enableBtProxy)
+        assertTrue(allOff.tetherOffload)
+        assertTrue(currentToml.get().contains("enable_usb_proxy = false"))
+        assertTrue(currentToml.get().contains("enable_bt_proxy = false"))
+        assertTrue(currentToml.get().contains("tether_offload = true"))
+
+        // 单独打开蓝牙共享代理 -> tether_offload 自动置 false 防绕过 Netfilter
+        val btOnly = repo.saveNetworkPolicySettings(allOff.withShareToggles(bt = true))
+        assertFalse(btOnly.enableApProxy)
+        assertFalse(btOnly.enableUsbProxy)
+        assertTrue(btOnly.enableBtProxy)
+        assertFalse(btOnly.tetherOffload)
+        assertTrue(currentToml.get().contains("enable_bt_proxy = true"))
+        assertTrue(currentToml.get().contains("tether_offload = false"))
 
         client.disconnect()
     }

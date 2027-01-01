@@ -39,6 +39,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -81,11 +82,13 @@ import com.helm.app.core.designsystem.BadgeTone
 import com.helm.app.core.designsystem.HyperBadge
 import com.helm.app.core.designsystem.HyperCard
 import com.helm.app.core.designsystem.HyperCollapsibleSection
+import com.helm.app.core.designsystem.ConfirmTone
 import com.helm.app.core.designsystem.HyperConfirmDialog
 import com.helm.app.core.designsystem.HyperListEntryRow
 import com.helm.app.core.designsystem.HyperMotionTokens
 import com.helm.app.core.designsystem.HyperOsTokens
 import com.helm.app.core.designsystem.HyperPillShape
+import com.helm.app.core.designsystem.HyperSearchBar
 import com.helm.app.core.designsystem.HyperSegmentedControl
 import com.helm.app.core.designsystem.HyperSwitchRow
 import com.helm.app.core.designsystem.LocalMotionReduced
@@ -121,10 +124,12 @@ fun RulesScreen(
     onSelectConnectionFilter: (ConnectionFilter) -> Unit,
     onSwitchConnectionRule: (ActiveConnectionUi, DynamicRuleAction, DynamicRuleMatchType, String) -> Unit,
     onCloseConnection: (String) -> Unit,
-    onCloseAllConnections: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onCloseAllConnections: () -> Unit,
+    onSetHotspotDeviceAlias: (String, String) -> Unit = { _, _ -> },
     onOpenAuditSheet: () -> Unit,
     onDismissAuditSheet: () -> Unit,
     onUndoDynamicRule: (String) -> Unit,
+    onPromoteDynamicRule: (String) -> Unit,
     onRequestResetDynamicRules: () -> Unit,
     onDismissResetDynamicRules: () -> Unit,
     onConfirmResetDynamicRules: () -> Unit,
@@ -183,7 +188,7 @@ fun RulesScreen(
                 onSelectFilter = onSelectConnectionFilter,
                 onSwitchRule = onSwitchConnectionRule,
                 onCloseOne = onCloseConnection,
-                onCloseAll = onCloseAllConnections,
+                onSetDeviceAlias = onSetHotspotDeviceAlias,
                 onOpenAudit = onOpenAuditSheet,
             )
             RulesSubTab.APP_FILTER -> AppFilterContainerPanel(
@@ -221,6 +226,7 @@ fun RulesScreen(
                 records = state.dynamicRecords,
                 busy = state.busyAction != null,
                 onUndo = onUndoDynamicRule,
+                onPromote = onPromoteDynamicRule,
                 onRequestResetAll = onRequestResetDynamicRules,
             )
         }
@@ -239,14 +245,29 @@ fun RulesScreen(
     if (state.showResetAuditConfirm) {
         HyperConfirmDialog(
             title = "恢复默认分流？",
-            message = "将清空 ${state.dynamicRecords.size} 条动态修改记录，手工维护的个人规则不受影响。",
+            message = "将清空 ${state.dynamicRecords.size} 条临时变更，永久与个人规则不受影响。",
             confirmText = "确认恢复",
-            isDanger = true,
+            confirmTone = ConfirmTone.DANGER,
             onConfirm = onConfirmResetDynamicRules,
             onDismiss = onDismissResetDynamicRules,
         )
     }
 }
+
+private data class PendingRuleSwitch(
+    val conn: ActiveConnectionUi,
+    val action: DynamicRuleAction,
+    val matchType: DynamicRuleMatchType,
+    val target: String,
+    val sourceTitle: String,
+)
+
+private data class EditingHotspotAlias(
+    val mac: String,
+    val currentAlias: String,
+    val deviceIpv4: String?,
+    val iface: String?,
+)
 
 @Composable
 private fun ActiveConnectionsPanel(
@@ -258,7 +279,7 @@ private fun ActiveConnectionsPanel(
     onSelectFilter: (ConnectionFilter) -> Unit,
     onSwitchRule: (ActiveConnectionUi, DynamicRuleAction, DynamicRuleMatchType, String) -> Unit,
     onCloseOne: (String) -> Unit,
-    onCloseAll: () -> Unit,
+    onSetDeviceAlias: (String, String) -> Unit,
     onOpenAudit: () -> Unit,
 ) {
     DisposableEffect(Unit) {
@@ -269,10 +290,12 @@ private fun ActiveConnectionsPanel(
     val filtered = state.filteredConnections
     val busy = state.busyAction != null
     var expandedConnId by remember { mutableStateOf<String?>(null) }
+    var pendingSwitch by remember { mutableStateOf<PendingRuleSwitch?>(null) }
+    var editingAlias by remember { mutableStateOf<EditingHotspotAlias?>(null) }
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val reduced = LocalMotionReduced.current
 
-    // 精简头部状态行
+    // 精简头部状态行（U3：改名为「临时变更」，去掉外部红色清空按钮）
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -297,43 +320,18 @@ private fun ActiveConnectionsPanel(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            HyperBadge(
-                text = "修改记录 (${state.dynamicRecords.size})",
-                tone = if (state.dynamicRecords.isNotEmpty()) BadgeTone.BLUE else BadgeTone.GRAY,
-                onClick = onOpenAudit,
-            )
-            HyperBadge(
-                text = "清空",
-                tone = BadgeTone.RED,
-                onClick = onCloseAll,
-            )
-        }
+        HyperBadge(
+            text = "临时变更 (${state.dynamicRecords.size})",
+            tone = if (state.dynamicRecords.isNotEmpty()) BadgeTone.BLUE else BadgeTone.GRAY,
+            onClick = onOpenAudit,
+        )
     }
 
-    // 实时模糊搜索框（IP / 应用或设备 / 域名）
-    OutlinedTextField(
+    // U5：圆角填充式搜索条（IP / 应用或设备 / 域名）
+    HyperSearchBar(
         value = state.connectionQuery,
         onValueChange = onQueryChange,
-        modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("搜索域名 / IP / 应用或设备...", fontSize = 13.sp) },
-        trailingIcon = if (state.connectionQuery.isNotEmpty()) {
-            {
-                Text(
-                    text = "✕",
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable { onQueryChange("") }
-                        .padding(6.dp),
-                )
-            }
-        } else {
-            null
-        },
-        singleLine = true,
-        shape = RoundedCornerShape(14.dp),
+        placeholder = "搜索域名 / IP / 应用或设备...",
     )
 
     // 精简筛选胶囊
@@ -417,12 +415,129 @@ private fun ActiveConnectionsPanel(
                 onToggleExpand = {
                     expandedConnId = if (expanded) null else conn.id
                 },
-                onSwitchRule = { action, matchType, target ->
-                    onSwitchRule(conn, action, matchType, target)
+                onRequestSwitchRule = { action, matchType, target ->
+                    val sourceTitle = if (conn.source.kind != ConnectionSourceKind.SYSTEM_UNKNOWN && conn.source.label.isNotBlank()) {
+                        conn.source.label
+                    } else {
+                        ""
+                    }
+                    pendingSwitch = PendingRuleSwitch(
+                        conn = conn,
+                        action = action,
+                        matchType = matchType,
+                        target = target,
+                        sourceTitle = sourceTitle,
+                    )
                 },
                 onClose = { onCloseOne(conn.id) },
+                onEditDeviceAlias = {
+                    val mac = conn.source.mac
+                    if (!mac.isNullOrBlank()) {
+                        editingAlias = EditingHotspotAlias(
+                            mac = mac,
+                            currentAlias = conn.source.customAlias.orEmpty(),
+                            deviceIpv4 = conn.source.deviceIpv4,
+                            iface = conn.source.iface,
+                        )
+                    }
+                },
             )
         }
+    }
+
+    // 热点设备备注弹窗（按 MAC 绑定，留空保存可恢复默认名称）
+    editingAlias?.let { target ->
+        var draft by remember(target.mac) { mutableStateOf(target.currentAlias) }
+        val metaLine = buildList {
+            add("MAC ${target.mac}")
+            target.iface?.takeIf { it.isNotBlank() }?.let { add("网卡 $it") }
+            target.deviceIpv4?.takeIf { it.isNotBlank() }?.let { add("IPv4 $it") }
+        }.joinToString(" · ")
+
+        AlertDialog(
+            onDismissRequest = { editingAlias = null },
+            shape = RoundedCornerShape(22.dp),
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Text(
+                    text = "热点设备备注",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = metaLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { if (it.length <= 32) draft = it },
+                        singleLine = true,
+                        placeholder = { Text("例如：MacBook / 客厅 iPad") },
+                        supportingText = { Text("留空保存可恢复默认名称") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        editingAlias = null
+                        onSetDeviceAlias(target.mac, draft)
+                    },
+                ) {
+                    Text("保存", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (target.currentAlias.isNotBlank()) {
+                        TextButton(
+                            onClick = {
+                                editingAlias = null
+                                onSetDeviceAlias(target.mac, "")
+                            },
+                        ) {
+                            Text("清除", color = HyperOsTokens.Danger)
+                        }
+                    }
+                    TextButton(onClick = { editingAlias = null }) {
+                        Text("取消")
+                    }
+                }
+            },
+        )
+    }
+
+    // U2：切换代理 / 直连二次确认弹窗
+    pendingSwitch?.let { req ->
+        val actionText = if (req.action == DynamicRuleAction.DIRECT) "直连" else "代理"
+        val matchLabel = when (req.matchType) {
+            DynamicRuleMatchType.DOMAIN -> "仅此域名"
+            DynamicRuleMatchType.DOMAIN_SUFFIX -> "整个主域名"
+            DynamicRuleMatchType.IP_CIDR -> "目标 IP"
+            DynamicRuleMatchType.PROCESS_NAME -> "应用进程"
+        }
+        val targetLine = if (req.sourceTitle.isNotBlank()) {
+            "${req.sourceTitle} · ${req.target}"
+        } else {
+            req.target
+        }
+        HyperConfirmDialog(
+            title = "切到$actionText？",
+            message = "$targetLine（$matchLabel）\n写入临时变更并断开旧连接，可随时撤销。",
+            confirmText = "切到$actionText",
+            confirmTone = if (req.action == DynamicRuleAction.DIRECT) ConfirmTone.DIRECT else ConfirmTone.PRIMARY,
+            onConfirm = {
+                pendingSwitch = null
+                onSwitchRule(req.conn, req.action, req.matchType, req.target)
+            },
+            onDismiss = { pendingSwitch = null },
+        )
     }
 }
 
@@ -432,8 +547,9 @@ private fun CompactConnectionCard(
     expanded: Boolean,
     busy: Boolean,
     onToggleExpand: () -> Unit,
-    onSwitchRule: (DynamicRuleAction, DynamicRuleMatchType, String) -> Unit,
+    onRequestSwitchRule: (DynamicRuleAction, DynamicRuleMatchType, String) -> Unit,
     onClose: () -> Unit,
+    onEditDeviceAlias: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val reduced = LocalMotionReduced.current
@@ -446,25 +562,35 @@ private fun CompactConnectionCard(
     )
 
     val hostTitle = conn.host.ifBlank { conn.destinationIp }.ifBlank { conn.displayTarget }
-    val sourceDisplay = when (conn.source.kind) {
-        ConnectionSourceKind.SYSTEM_UNKNOWN -> "未知来源"
-        else -> conn.source.label
-    }
     val compactRule = conn.rulePayload.ifBlank { conn.rule }.ifBlank { "默认" }
+    val hasNamedSource = conn.source.kind != ConnectionSourceKind.SYSTEM_UNKNOWN && conn.source.label.isNotBlank()
+    // U1：应用名/热点设备名为主标题，未匹配到名称时直接显示连接地址；副标题显示连接地址 · 命中规则
+    val primaryTitle = if (hasNamedSource) conn.source.label else hostTitle
+    val secondaryLine = if (hasNamedSource) {
+        "$hostTitle · $compactRule"
+    } else {
+        val secondaryAddr = if (conn.host.isNotBlank() && conn.destinationIp.isNotBlank() && conn.destinationIp != conn.host) {
+            conn.destinationIp
+        } else {
+            "未知来源"
+        }
+        "$secondaryAddr · $compactRule"
+    }
+    val canSwitchDefault = !busy && conn.defaultMatchTarget.isNotBlank()
 
     HyperCard(
         modifier = modifier.animateContentSize(HyperMotionTokens.expandSpringSize(reduced)),
         onClick = onToggleExpand,
         contentPaddingDp = 14,
     ) {
-        // 第 1 行：大字域名/IP + 右侧可点「代理 / 直连」胶囊
+        // 第 1 行：主标题（应用/设备名，或无名时的连接地址）+ 右侧纯状态展示胶囊（不可直接点切）
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = hostTitle,
+                text = primaryTitle,
                 fontSize = 14.5.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -472,27 +598,28 @@ private fun CompactConnectionCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f).padding(end = 10.dp),
             )
+            val (badgeText, badgeTone) = when {
+                conn.isDnsHijack -> "DNS" to BadgeTone.AMBER
+                conn.isDirect -> "直连" to BadgeTone.GREEN
+                else -> "代理" to BadgeTone.BLUE
+            }
             HyperBadge(
-                text = if (conn.isDirect) "直连" else "代理",
-                tone = if (conn.isDirect) BadgeTone.GREEN else BadgeTone.BLUE,
-                onClick = if (!busy && conn.defaultMatchTarget.isNotBlank()) {
-                    { onSwitchRule(targetAction, conn.defaultMatchType, conn.defaultMatchTarget) }
-                } else {
-                    null
-                },
+                text = badgeText,
+                tone = badgeTone,
+                onClick = null,
             )
         }
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        // 第 2 行：应用名 · 命中规则 + 折叠箭头
+        // 第 2 行：副标题（连接地址 · 命中规则）+ 折叠箭头
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "$sourceDisplay · $compactRule",
+                text = secondaryLine,
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -511,7 +638,7 @@ private fun CompactConnectionCard(
             )
         }
 
-        // 展开详情：完整链路、源/目标 IP:端口、上下行流量、粒度与断开
+        // U2：展开操作面板（链路/地址/流量 + 独立「切到代理」「切到直连」按钮 + 粒度 + 断开）
         AnimatedVisibility(
             visible = expanded,
             enter = fadeIn(HyperMotionTokens.floatFast(reduced)) +
@@ -523,10 +650,24 @@ private fun CompactConnectionCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(1.dp))
+                if (conn.source.kind == ConnectionSourceKind.EXTERNAL_DEVICE) {
+                    val deviceDetail = buildList {
+                        conn.source.mac?.takeIf { it.isNotBlank() }?.let { add("MAC $it") }
+                        conn.source.iface?.takeIf { it.isNotBlank() }?.let { add("网卡 $it") }
+                        conn.source.deviceIpv4?.takeIf { it.isNotBlank() }?.let { add("IPv4 $it") }
+                    }.joinToString(" · ").ifBlank { "未匹配到邻居 MAC" }
+                    Text(
+                        text = "设备：$deviceDetail",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
                     text = "链路：${conn.chainSummary}",
                     fontSize = 11.5.sp,
@@ -546,25 +687,132 @@ private fun CompactConnectionCard(
                     text = "地址：$srcAddr → $dstAddr",
                     fontSize = 11.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+                Text(
+                    text = "流量：↑${formatBytes(conn.upload)} ↓${formatBytes(conn.download)}",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                // 独立的「切到代理」/「切到直连」操作按钮（点击触发二次确认）
+                val isProxyActive = !conn.isDirect && !conn.isDnsHijack
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "流量：↑${formatBytes(conn.upload)} ↓${formatBytes(conn.download)}",
-                        fontSize = 11.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isProxyActive) {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                        } else {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (isProxyActive) {
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+                            } else {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                            },
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = !isProxyActive && canSwitchDefault) {
+                                onRequestSwitchRule(
+                                    DynamicRuleAction.PROXY,
+                                    conn.defaultMatchType,
+                                    conn.defaultMatchTarget,
+                                )
+                            },
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (isProxyActive) "当前代理" else "切到代理",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isProxyActive) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (conn.isDirect) {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                        } else {
+                            HyperOsTokens.Success.copy(alpha = 0.14f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (conn.isDirect) {
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+                            } else {
+                                HyperOsTokens.Success.copy(alpha = 0.35f)
+                            },
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = !conn.isDirect && canSwitchDefault) {
+                                onRequestSwitchRule(
+                                    DynamicRuleAction.DIRECT,
+                                    conn.defaultMatchType,
+                                    conn.defaultMatchTarget,
+                                )
+                            },
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (conn.isDirect) "当前直连" else "切到直连",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (conn.isDirect) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                } else {
+                                    HyperOsTokens.Success
+                                },
+                            )
+                        }
+                    }
+                }
+
+                // 辅助操作行：匹配粒度与断开连接
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End,
+                ) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        if (conn.source.kind == ConnectionSourceKind.EXTERNAL_DEVICE &&
+                            !conn.source.mac.isNullOrBlank()
+                        ) {
+                            HyperBadge(
+                                text = if (conn.source.customAlias.isNullOrBlank()) "备注" else "改备注",
+                                tone = BadgeTone.BLUE,
+                                onClick = if (!busy) onEditDeviceAlias else null,
+                            )
+                        }
                         Box {
                             HyperBadge(
                                 text = "粒度 ▾",
@@ -580,7 +828,7 @@ private fun CompactConnectionCard(
                                         text = { Text("仅此域名 (${conn.host})") },
                                         onClick = {
                                             showGranularityMenu = false
-                                            onSwitchRule(targetAction, DynamicRuleMatchType.DOMAIN, conn.host)
+                                            onRequestSwitchRule(targetAction, DynamicRuleMatchType.DOMAIN, conn.host)
                                         },
                                     )
                                 }
@@ -589,7 +837,7 @@ private fun CompactConnectionCard(
                                         text = { Text("整个主域名 ($root)") },
                                         onClick = {
                                             showGranularityMenu = false
-                                            onSwitchRule(targetAction, DynamicRuleMatchType.DOMAIN_SUFFIX, root)
+                                            onRequestSwitchRule(targetAction, DynamicRuleMatchType.DOMAIN_SUFFIX, root)
                                         },
                                     )
                                 }
@@ -598,7 +846,7 @@ private fun CompactConnectionCard(
                                         text = { Text("按目标 IP (${conn.destinationIp})") },
                                         onClick = {
                                             showGranularityMenu = false
-                                            onSwitchRule(targetAction, DynamicRuleMatchType.IP_CIDR, conn.destinationIp)
+                                            onRequestSwitchRule(targetAction, DynamicRuleMatchType.IP_CIDR, conn.destinationIp)
                                         },
                                     )
                                 }
@@ -621,6 +869,7 @@ private fun DynamicAuditSheetContent(
     records: List<DynamicRuleRecord>,
     busy: Boolean,
     onUndo: (String) -> Unit,
+    onPromote: (String) -> Unit,
     onRequestResetAll: () -> Unit,
 ) {
     val timeFormatter = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
@@ -637,7 +886,7 @@ private fun DynamicAuditSheetContent(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "修改记录",
+                text = "临时变更",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
             )
@@ -661,7 +910,7 @@ private fun DynamicAuditSheetContent(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "暂无修改记录",
+                    text = "暂无临时变更",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -672,7 +921,7 @@ private fun DynamicAuditSheetContent(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(340.dp),
+                .height(360.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(records, key = { it.id }) { rec ->
@@ -686,53 +935,76 @@ private fun DynamicAuditSheetContent(
                 } else {
                     BadgeTone.BLUE
                 }
+                val targetAddr = rec.target.ifBlank { rec.ruleLine }
+                val hasNamedSource = rec.sourceLabel.isNotBlank() &&
+                    rec.sourceLabel != "系统 / 未知" &&
+                    rec.sourceLabel != "未知来源"
+                val primaryTitle = if (hasNamedSource) rec.sourceLabel else targetAddr
+                val secondaryText = if (hasNamedSource) {
+                    "$targetAddr · ${timeFormatter.format(Date(rec.tsMs))}"
+                } else {
+                    "${rec.matchType.wireLabel} · ${timeFormatter.format(Date(rec.tsMs))}"
+                }
+
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .padding(horizontal = 13.dp, vertical = 11.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                HyperBadge(text = transitionLabel, tone = transitionTone)
-                                if (rec.sourceLabel.isNotBlank()) {
-                                    Text(
-                                        text = rec.sourceLabel,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
+                        // U4：应用/设备名在上（无名时显示连接地址）+ 变更方向标签
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
                             Text(
-                                text = rec.target.ifBlank { rec.ruleLine },
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
+                                text = primaryTitle,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
                             )
-                            Text(
-                                text = timeFormatter.format(Date(rec.tsMs)),
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            HyperBadge(text = transitionLabel, tone = transitionTone)
                         }
-                        HyperBadge(
-                            text = "撤销",
-                            tone = BadgeTone.BLUE,
-                            onClick = if (busy) null else ({ onUndo(rec.id) }),
+
+                        // 连接地址小字 + 时间
+                        Text(
+                            text = secondaryText,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+
+                        // 操作行：永久保存 + 撤销
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 2.dp),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                HyperBadge(
+                                    text = "永久保存",
+                                    tone = BadgeTone.GREEN,
+                                    onClick = if (busy) null else ({ onPromote(rec.id) }),
+                                )
+                                HyperBadge(
+                                    text = "撤销",
+                                    tone = BadgeTone.BLUE,
+                                    onClick = if (busy) null else ({ onUndo(rec.id) }),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -812,28 +1084,10 @@ private fun AppFilterContainerPanel(
         }
     }
 
-    OutlinedTextField(
+    HyperSearchBar(
         value = state.appQuery,
         onValueChange = onQueryChange,
-        modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text("搜索应用或包名...", fontSize = 13.sp) },
-        trailingIcon = if (state.appQuery.isNotEmpty()) {
-            {
-                Text(
-                    text = "✕",
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable { onQueryChange("") }
-                        .padding(6.dp),
-                )
-            }
-        } else {
-            null
-        },
-        singleLine = true,
-        shape = RoundedCornerShape(14.dp),
+        placeholder = "搜索应用或包名...",
     )
 
     Row(
@@ -1121,7 +1375,7 @@ private fun RulesAndNetworkPanel(
                 )
             }
         } else {
-            // 2. 常用网络开关卡（热点共享代理 + 连指定 Wi-Fi 自动暂停）
+            // 2. 常用网络开关卡（3 个独立共享代理开关 + 指定 Wi-Fi 暂停）
             HyperCard(
                 modifier = Modifier.animateContentSize(HyperMotionTokens.expandSpringSize(reduced)),
                 contentPaddingDp = 15,
@@ -1130,12 +1384,35 @@ private fun RulesAndNetworkPanel(
                     title = "热点共享代理",
                     checked = policy.enableApProxy,
                     onCheckedChange = { enabled ->
-                        onUpdateAndSavePolicy {
-                            it.copy(
-                                enableApProxy = enabled,
-                                tetherOffload = !enabled,
-                            )
-                        }
+                        onUpdateAndSavePolicy { it.withShareToggles(ap = enabled) }
+                    },
+                    enabled = !busy && policyLoaded,
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                )
+
+                HyperSwitchRow(
+                    title = "USB 网络共享代理",
+                    checked = policy.enableUsbProxy,
+                    onCheckedChange = { enabled ->
+                        onUpdateAndSavePolicy { it.withShareToggles(usb = enabled) }
+                    },
+                    enabled = !busy && policyLoaded,
+                )
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                )
+
+                HyperSwitchRow(
+                    title = "蓝牙网络共享代理",
+                    checked = policy.enableBtProxy,
+                    onCheckedChange = { enabled ->
+                        onUpdateAndSavePolicy { it.withShareToggles(bt = enabled) }
                     },
                     enabled = !busy && policyLoaded,
                 )
@@ -1370,13 +1647,10 @@ private fun ActiveRulesSheetContent(
             )
         }
 
-        OutlinedTextField(
+        HyperSearchBar(
             value = state.ruleQuery,
             onValueChange = onQueryChange,
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("搜索域名 / 策略组...", fontSize = 13.sp) },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
+            placeholder = "搜索域名 / 策略组...",
         )
 
         if (state.rulesErrorMessage != null) {

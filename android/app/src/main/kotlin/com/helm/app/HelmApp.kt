@@ -12,7 +12,9 @@ import com.helm.app.data.ConfigRepository
 import com.helm.app.data.ConnectivityProbeRepository
 import com.helm.app.data.DiagnosticsRepository
 import com.helm.app.data.DynamicRuleRepository
+import com.helm.app.data.HotspotAliasStore
 import com.helm.app.data.ProxyRepository
+import com.helm.app.data.SharedPrefsHotspotAliasStore
 import com.helm.app.data.SharedPrefsNodeDelayStore
 import com.helm.app.data.StatusRepository
 
@@ -56,8 +58,12 @@ class HelmApp : Application() {
         ConfigRepository(rpcClient, mihomoGateway, AndroidAppSigningProvider(this))
     }
 
+    val hotspotAliasStore: HotspotAliasStore by lazy {
+        SharedPrefsHotspotAliasStore(this)
+    }
+
     val dynamicRuleRepository: DynamicRuleRepository by lazy {
-        DynamicRuleRepository(rpcClient, mihomoGateway)
+        DynamicRuleRepository(rpcClient, mihomoGateway, hotspotAliasStore)
     }
 
     private var startedActivities = 0

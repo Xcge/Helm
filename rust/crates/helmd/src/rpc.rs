@@ -11,11 +11,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use helm_config::{
-    audit_clash_config, extract_subscription_block, harden_dir_permissions, matches_connection,
-    normalize_clash_config, restore_subscription_block, sha256_hex, ConfigTxManager, CoreEngine,
-    DynamicAction, DynamicApplyRequest, DynamicAuditEntry, DynamicMatchType, DynamicRuleStore,
-    HelmdConfig, HelmdTomlValidator, NoopValidator, ProxyMode, TxApplyOptions,
+    audit_clash_config, ensure_dynamic_rules_in_clash_yaml, extract_subscription_block,
+    harden_dir_permissions, matches_connection, normalize_clash_config, restore_subscription_block,
+    sha256_hex, sync_tun_in_clash_yaml, ConfigTxManager, CoreEngine, DynamicAction,
+    DynamicApplyRequest, DynamicAuditEntry, DynamicMatchType, DynamicRuleStore, HelmdConfig,
+    HelmdTomlValidator, NoopValidator, ProxyMethod, ProxyMode, TxApplyOptions,
     DEFAULT_MAX_SNAPSHOTS, DYNAMIC_DIRECT_PROVIDER, DYNAMIC_PROXY_PROVIDER, NET_ADMIN_GID,
+    PERMANENT_DIRECT_PROVIDER, PERMANENT_PROXY_PROVIDER,
 };
 use helm_net::{
     discover_active_users, parse_block_list, read_neighbors, AndroidSysOps, FirewallEngine,
@@ -32,13 +34,14 @@ use helm_proto::{
     ConfigSubGetResult, ConfigSubSetParams, ConfigTarget, ConfigTxApplyParams, ConfigTxApplyResult,
     ConfigTxStatus, CoreEngineInfo, CoreEnginesResult, CoreState, CoreSwitchParams,
     CoreSwitchResult, DaemonEventPayload, DynamicRuleAction, DynamicRuleApplyParams,
-    DynamicRuleApplyResult, DynamicRuleListResult, DynamicRuleMatchType, DynamicRuleRecord,
-    DynamicRuleResetParams, DynamicRuleResetResult, DynamicRuleUndoParams, DynamicRuleUndoResult,
-    Event, FirewallCheckResult, FirewallPhase, FirewallRepairResult, HelloParams, HelloResult,
-    LogChannel, LogTailChannel, LogsTailParams, LogsTailResult, MihomoProxyHttpParams,
-    MihomoProxyWsParams, MihomoProxyWsStopParams, NetworkNeighborsResult, Request, Response,
-    RpcError, RpcErrorCode, ServerMessage, SetBlockListParams, SetProxyFilterParams,
-    StatusSnapshot, SubscribeEventsParams, WifiStatusResult, PROTO_VERSION,
+    DynamicRuleApplyResult, DynamicRuleListResult, DynamicRuleMatchType, DynamicRulePromoteParams,
+    DynamicRulePromoteResult, DynamicRuleRecord, DynamicRuleResetParams, DynamicRuleResetResult,
+    DynamicRuleUndoParams, DynamicRuleUndoResult, Event, FirewallCheckResult, FirewallPhase,
+    FirewallRepairResult, HelloParams, HelloResult, LogChannel, LogTailChannel, LogsTailParams,
+    LogsTailResult, MihomoProxyHttpParams, MihomoProxyWsParams, MihomoProxyWsStopParams,
+    NetworkNeighborsResult, Request, Response, RpcError, RpcErrorCode, ServerMessage,
+    SetBlockListParams, SetProxyFilterParams, StatusSnapshot, SubscribeEventsParams,
+    WifiStatusResult, PROTO_VERSION,
 };
 use helm_watch::probe_wifi_status;
 use serde::de::DeserializeOwned;
@@ -48,7 +51,25 @@ use crate::apk_cert::ApkCertCache;
 use crate::auth::{authorize_peer, PeerIdentity};
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// `meow` 核心不支持 Android TUN 时的统一错误文案。
+pub const MEOW_TUN_UNSUPPORTED_MSG: &str =
+    "meow 核心暂不支持 Android TUN，使用 MIXED / TUN 请先切换至 mihomo 核心";
 const DEFAULT_LOG_TAIL_LINES: usize = 200;
+
+/// 判断当前代理配置是否依赖核心创建 Android TUN 网卡（`MIXED` 或 `proxy.mode = "core"`）。
+pub fn config_requires_tun(cfg: &HelmdConfig) -> bool {
+    cfg.proxy.mode == ProxyMode::Core || cfg.proxy.method == ProxyMethod::Mixed
+}
+
+/// 若系统存在 `/dev/tun` 但缺少 `/dev/net/tun`，尝试补建软链以兼容标准 Linux TUN 路径。
+fn ensure_dev_net_tun_symlink() {
+    let dev_tun = Path::new("/dev/tun");
+    let dev_net_tun = Path::new("/dev/net/tun");
+    if dev_tun.exists() && !dev_net_tun.exists() {
+        let _ = fs::create_dir_all("/dev/net");
+        let _ = std::os::unix::fs::symlink("../tun", dev_net_tun);
+    }
+}
 const MAX_LOG_TAIL_LINES: usize = 2000;
 const MAX_LOG_TAIL_BYTES: u64 = 512 * 1024;
 const WRITER_CHANNEL_CAPACITY: usize = 256;
@@ -281,7 +302,7 @@ impl DaemonState {
             .collect()
     }
 
-    /// 将指定 `core.engine` 原子持久化至 `helmd.toml`。
+    /// 将指定 `core.engine`（及当前内存中的 `proxy.method`/`proxy.mode`）原子持久化至 `helmd.toml`。
     pub fn persist_core_engine(&self, engine: CoreEngine) -> Result<(), String> {
         let mut cfg_to_save = if self.config_path.exists() {
             fs::read_to_string(&self.config_path)
@@ -293,6 +314,8 @@ impl DaemonState {
             self.config.clone()
         };
         cfg_to_save.core.engine = engine;
+        cfg_to_save.proxy.method = self.config.proxy.method;
+        cfg_to_save.proxy.mode = self.config.proxy.mode;
         let toml_text = cfg_to_save
             .to_toml_string()
             .map_err(|e| format!("序列化 helmd.toml 失败：{e}"))?;
@@ -320,6 +343,151 @@ impl DaemonState {
             .api_client()
             .reload_config(&effective.to_string_lossy(), true)
             .map_err(|e| format!("热重载失败：{e}"))
+    }
+
+    /// 联动核心 `clash/config.yaml` 中的 `tun.enable` / `tun.device` 以匹配当前代理方式：
+    /// - `TUN (proxy.mode = "core")` 或 `MIXED`：确保 `tun.enable: true` 且 `tun_device` 已就绪；
+    /// - `TPROXY` / `REDIRECT`：确保 `tun.enable: false` 且残留 TUN 网卡已释放。
+    ///
+    /// 返回 `Ok(changed)` 表示本次是否原子修改了 `clash/config.yaml`。
+    pub fn sync_core_tun_for_firewall(&mut self) -> Result<bool, String> {
+        let needs_tun = config_requires_tun(&self.config);
+        if needs_tun && self.config.core.engine == CoreEngine::Meow {
+            return Err(MEOW_TUN_UNSUPPORTED_MSG.to_string());
+        }
+        if needs_tun {
+            ensure_dev_net_tun_symlink();
+        }
+        let tun_dev = self.config.core.tun_device.clone();
+        let clash_path = self.target_path(ConfigTarget::Clash);
+        let raw_yaml = fs::read_to_string(&clash_path)
+            .map_err(|e| format!("读取 `{}` 失败：{e}", clash_path.display()))?;
+
+        let (next_yaml, changed) = sync_tun_in_clash_yaml(&raw_yaml, needs_tun, &tun_dev);
+        let core_running = self.core.is_healthy();
+        let mut snap_id: Option<String> = None;
+
+        if changed {
+            let tx = self.tx_manager_for(ConfigTarget::Clash);
+            let validator = MihomoValidator::from_config(&self.config);
+            let reason = if needs_tun {
+                format!("启用 TUN（{}）适配 MIXED/TUN 代理方式", tun_dev)
+            } else {
+                "关闭 TUN 适配 TPROXY/REDIRECT 代理方式".to_string()
+            };
+            let res = tx
+                .apply(
+                    &next_yaml,
+                    &validator,
+                    TxApplyOptions {
+                        dry_run: false,
+                        expected_sha256: None,
+                        reason: Some(reason),
+                    },
+                )
+                .map_err(|e| format!("同步核心 TUN 配置失败：{e}"))?;
+            snap_id = res.backup_snapshot_id;
+
+            if core_running {
+                if let Err(err) = self.reload_active_core_config() {
+                    self.record_log(
+                        LogChannel::Firewall,
+                        "WARN",
+                        format!("同步 TUN 后热重载核心失败（将尝试重启核心）：{err}"),
+                    );
+                }
+            }
+        }
+
+        if needs_tun && core_running {
+            if !self.wait_for_tun_device(&tun_dev, true, Duration::from_millis(1500)) {
+                self.record_log(
+                    LogChannel::Firewall,
+                    "INFO",
+                    format!(
+                        "热重载后未检测到 TUN 网卡 `{tun_dev}`，正在平滑重启 {} 核心...",
+                        self.config.core.engine.as_str()
+                    ),
+                );
+                if let Err(restart_err) = self.core.restart() {
+                    self.rollback_clash_tun_on_failure(changed, snap_id.as_deref());
+                    return Err(format!(
+                        "为启用 TUN 重启 {} 核心失败：{restart_err}",
+                        self.config.core.engine.as_str()
+                    ));
+                }
+                if !self.wait_for_tun_device(&tun_dev, true, Duration::from_millis(3000)) {
+                    self.rollback_clash_tun_on_failure(changed, snap_id.as_deref());
+                    return Err(format!(
+                        "核心（{}）已开启 tun.enable 但未创建虚拟网卡 `{tun_dev}`，已回滚配置",
+                        self.config.core.engine.as_str()
+                    ));
+                }
+            }
+        } else if !needs_tun && changed && core_running {
+            // 若热重载未能立即销毁残留 TUN 网卡，平滑重启核心释放 TUN 与 auto-route 路由
+            if !self.wait_for_tun_device(&tun_dev, false, Duration::from_millis(800)) {
+                self.record_log(
+                    LogChannel::Firewall,
+                    "INFO",
+                    format!("关闭 TUN 后网卡 `{tun_dev}` 仍存在，平滑重启核心以释放"),
+                );
+                let _ = self.core.restart();
+            }
+        }
+
+        Ok(changed)
+    }
+
+    fn wait_for_tun_device(&self, tun_dev: &str, expect_present: bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.firewall.sys().tun_device_exists(tun_dev) == expect_present {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn rollback_clash_tun_on_failure(&mut self, changed: bool, snap_id: Option<&str>) {
+        if !changed {
+            return;
+        }
+        let tx = self.tx_manager_for(ConfigTarget::Clash);
+        if tx.rollback(snap_id).is_ok() && self.core.is_healthy() {
+            let _ = self.reload_active_core_config();
+        }
+    }
+
+    /// 幂等确保 `clash/config.yaml` 已挂载 `动态直连/动态代理/永久直连/永久代理` rule-providers 与 rules。
+    fn ensure_permanent_rules_in_config(&mut self) -> Result<bool, String> {
+        let _ = self.dynamic_rule_store().ensure_rule_files_exist();
+        let clash_path = self.target_path(ConfigTarget::Clash);
+        let raw_yaml = fs::read_to_string(&clash_path)
+            .map_err(|e| format!("读取 `{}` 失败：{e}", clash_path.display()))?;
+        let out = ensure_dynamic_rules_in_clash_yaml(&raw_yaml);
+        if !out.dynamic_rules_injected {
+            return Ok(false);
+        }
+        let tx = self.tx_manager_for(ConfigTarget::Clash);
+        let validator = MihomoValidator::from_config(&self.config);
+        tx.apply(
+            &out.yaml,
+            &validator,
+            TxApplyOptions {
+                dry_run: false,
+                expected_sha256: None,
+                reason: Some("自动挂载永久直连/永久代理规则集".to_string()),
+            },
+        )
+        .map_err(|e| format!("写入永久规则集配置失败：{e}"))?;
+        if self.core.is_healthy() {
+            let _ = self.reload_active_core_config();
+        }
+        Ok(true)
     }
 
     /// 发射防火墙阶段与门控状态变更事件。
@@ -881,7 +1049,7 @@ fn dispatch_request_unlocked_aware(
                     );
                 }
             }
-            // 锁外只读 /proc/net/arp，零子进程开销
+            // 锁外读取 /proc/net/arp 与带 2s 缓存的 ip -6 neigh 邻居表
             let entries = read_neighbors();
             (
                 ok_json(id, NetworkNeighborsResult { entries }),
@@ -1066,6 +1234,21 @@ pub fn dispatch_request(
             ),
         },
         "firewall.enable" | "firewall.renew" => {
+            let tun_changed = match state.sync_core_tun_for_firewall() {
+                Ok(changed) => changed,
+                Err(err) => {
+                    state.record_log(
+                        LogChannel::Firewall,
+                        "ERROR",
+                        format!("防火墙启用/重建前联动核心 TUN 失败：{err}"),
+                    );
+                    state.emit_firewall_phase();
+                    return (
+                        Response::err(id, RpcError::new(RpcErrorCode::EFirewallFailed, err)),
+                        DispatchSideEffect::None,
+                    );
+                }
+            };
             let ctx = state.build_runtime_ctx();
             let cfg = state.config.clone();
             match state.firewall.enable(&cfg, &ctx) {
@@ -1077,7 +1260,11 @@ pub fn dispatch_request(
                     state.record_log(
                         LogChannel::Firewall,
                         "INFO",
-                        format!("防火墙已启用 method={}", out.effective_method.as_str()),
+                        format!(
+                            "防火墙已启用 method={} mode={}",
+                            out.effective_method.as_str(),
+                            cfg.proxy.mode.as_str()
+                        ),
                     );
                     (
                         Response::ok(
@@ -1092,6 +1279,12 @@ pub fn dispatch_request(
                     )
                 }
                 Err(e) => {
+                    state.record_log(
+                        LogChannel::Firewall,
+                        "ERROR",
+                        format!("防火墙启用/重建失败（已自动回滚）：{e}"),
+                    );
+                    state.rollback_clash_tun_on_failure(tun_changed, None);
                     state.emit_firewall_phase();
                     (
                         Response::err(
@@ -1334,6 +1527,7 @@ pub fn dispatch_request(
         "rules.dynamic_apply" => handle_rules_dynamic_apply(state, id, req.params),
         "rules.dynamic_undo" => handle_rules_dynamic_undo(state, id, req.params),
         "rules.dynamic_reset" => handle_rules_dynamic_reset(state, id, req.params),
+        "rules.dynamic_promote" => handle_rules_dynamic_promote(state, id, req.params),
         "config.get" => handle_config_get(state, id, req.params),
         "config.tx_apply" => handle_config_tx_apply(state, id, req.params),
         "config.rollback" => handle_config_rollback(state, id, req.params),
@@ -1762,6 +1956,22 @@ fn apply_config_tx(
     };
 
     let core_was_healthy = p.target == ConfigTarget::Clash && state.core.is_healthy();
+    if p.target == ConfigTarget::Helmd {
+        if let Ok((next_cfg, _)) = HelmdConfig::from_toml_str(&effective_content) {
+            if next_cfg.core.engine == CoreEngine::Meow && config_requires_tun(&next_cfg) {
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(
+                            RpcErrorCode::EConfigValidationFailed,
+                            MEOW_TUN_UNSUPPORTED_MSG,
+                        ),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        }
+    }
     let outcome = match p.target {
         ConfigTarget::Helmd => tx.apply(&effective_content, &HelmdTomlValidator, opts),
         ConfigTarget::Clash => {
@@ -2225,7 +2435,7 @@ fn handle_rules_dynamic_apply(
 
     let targets = [(entry.match_type, entry.target.clone())];
     let (reloaded, closed_conns) =
-        reload_dynamic_rules_and_close_conns(state, &targets, p.close_matching_conns);
+        reload_dynamic_rules_and_close_conns(state, &targets, p.close_matching_conns, false);
 
     state.record_log(
         LogChannel::Helmd,
@@ -2277,7 +2487,7 @@ fn handle_rules_dynamic_undo(
 
     let targets = [(undone.match_type, undone.target.clone())];
     let (reloaded, closed_conns) =
-        reload_dynamic_rules_and_close_conns(state, &targets, p.close_matching_conns);
+        reload_dynamic_rules_and_close_conns(state, &targets, p.close_matching_conns, false);
 
     state.record_log(
         LogChannel::Helmd,
@@ -2339,7 +2549,7 @@ fn handle_rules_dynamic_reset(
         .map(|e| (e.match_type, e.target))
         .collect();
     let (reloaded, closed_conns) =
-        reload_dynamic_rules_and_close_conns(state, &targets, p.close_matching_conns);
+        reload_dynamic_rules_and_close_conns(state, &targets, p.close_matching_conns, false);
 
     state.record_log(
         LogChannel::Helmd,
@@ -2363,11 +2573,75 @@ fn handle_rules_dynamic_reset(
     )
 }
 
-/// 刷新 Mihomo 动态规则集（优先局部 `PUT /providers/rules/...`，失败降级轻量重载配置）并精准断开匹配旧连接。
+fn handle_rules_dynamic_promote(
+    state: &mut DaemonState,
+    id: u64,
+    params: Option<Value>,
+) -> (Response, DispatchSideEffect) {
+    let p: DynamicRulePromoteParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(err) => return (Response::err(id, err), DispatchSideEffect::None),
+    };
+
+    if let Err(err) = state.ensure_permanent_rules_in_config() {
+        return (
+            Response::err(id, RpcError::new(RpcErrorCode::EInternal, err)),
+            DispatchSideEffect::None,
+        );
+    }
+
+    let store = state.dynamic_rule_store();
+    let outcome = match store.promote_to_permanent(&p.record_id) {
+        Ok(o) => o,
+        Err(helm_config::DynamicRuleError::NotFound(msg)) => {
+            return (
+                Response::err(id, RpcError::new(RpcErrorCode::EInvalidParam, msg)),
+                DispatchSideEffect::None,
+            );
+        }
+        Err(e) => {
+            return (
+                Response::err(id, RpcError::new(RpcErrorCode::EInternal, e.to_string())),
+                DispatchSideEffect::None,
+            );
+        }
+    };
+
+    let targets = [(outcome.record.match_type, outcome.record.target.clone())];
+    let (reloaded, closed_conns) =
+        reload_dynamic_rules_and_close_conns(state, &targets, p.close_matching_conns, true);
+
+    state.record_log(
+        LogChannel::Helmd,
+        "INFO",
+        format!(
+            "临时变更已永久保存：{} -> {} (reloaded={}, closed_conns={})",
+            outcome.record.rule_line, outcome.target_file, reloaded, closed_conns
+        ),
+    );
+
+    (
+        ok_json(
+            id,
+            DynamicRulePromoteResult {
+                promoted_id: outcome.record.id,
+                rule_line: outcome.record.rule_line,
+                action: action_to_proto(outcome.record.new_action),
+                target_file: outcome.target_file,
+                reloaded,
+                closed_conns,
+            },
+        ),
+        DispatchSideEffect::None,
+    )
+}
+
+/// 刷新 Mihomo 动态/永久规则集（优先局部 `PUT /providers/rules/...`，失败降级轻量重载配置）并精准断开匹配旧连接。
 fn reload_dynamic_rules_and_close_conns(
     state: &DaemonState,
     targets: &[(DynamicMatchType, String)],
     close_matching_conns: bool,
+    include_permanent: bool,
 ) -> (bool, u32) {
     let api = state.core.api_client().with_timeout(Duration::from_secs(3));
     if api.get_version().is_err() {
@@ -2376,7 +2650,13 @@ fn reload_dynamic_rules_and_close_conns(
 
     let direct_ok = api.reload_rule_provider(DYNAMIC_DIRECT_PROVIDER).is_ok();
     let proxy_ok = api.reload_rule_provider(DYNAMIC_PROXY_PROVIDER).is_ok();
-    let reloaded = if direct_ok && proxy_ok {
+    let perm_ok = if include_permanent {
+        api.reload_rule_provider(PERMANENT_DIRECT_PROVIDER).is_ok()
+            && api.reload_rule_provider(PERMANENT_PROXY_PROVIDER).is_ok()
+    } else {
+        true
+    };
+    let reloaded = if direct_ok && proxy_ok && perm_ok {
         true
     } else {
         state
@@ -2864,6 +3144,8 @@ fn handle_core_switch_unlocked(
     };
 
     let mut switch_guard = SwitchSlotGuard::new(Arc::clone(state));
+    let fallback_tun_to_tproxy =
+        target_engine == CoreEngine::Meow && config_requires_tun(&cfg_snapshot);
 
     // 阶段 1：[PREFLIGHT_CHECK]（锁外离线预检，失败零断流）
     let target_bin = core_bin_path(&cfg_snapshot, target_engine);
@@ -2914,6 +3196,7 @@ fn handle_core_switch_unlocked(
     let _ = old_api
         .with_timeout(Duration::from_secs(1))
         .close_all_connections();
+    let mut tun_disable_snap_id: Option<String> = None;
     {
         let Ok(mut st) = state.lock() else {
             return (
@@ -2926,6 +3209,34 @@ fn handle_core_switch_unlocked(
         };
         let _ = st.core.stop();
         st.observation_window = None;
+
+        // 从 mihomo 的 MIXED / TUN 切至 meow 时，先关闭 clash/config.yaml 的 tun.enable 并回落为 TPROXY
+        if fallback_tun_to_tproxy {
+            let tun_dev = st.config.core.tun_device.clone();
+            if let Ok(raw_yaml) = fs::read_to_string(&clash_yaml) {
+                let (next_yaml, changed) = sync_tun_in_clash_yaml(&raw_yaml, false, &tun_dev);
+                if changed {
+                    let tx = st.tx_manager_for(ConfigTarget::Clash);
+                    let validator =
+                        MihomoValidator::from_config_for_engine(&st.config, target_engine);
+                    if let Ok(res) = tx.apply(
+                        &next_yaml,
+                        &validator,
+                        TxApplyOptions {
+                            dry_run: false,
+                            expected_sha256: None,
+                            reason: Some("切换至 meow 核心时自动关闭 TUN".to_string()),
+                        },
+                    ) {
+                        tun_disable_snap_id = res.backup_snapshot_id;
+                    }
+                }
+            }
+            st.config.proxy.method = ProxyMethod::Tproxy;
+            if st.config.proxy.mode == ProxyMode::Core {
+                st.config.proxy.mode = ProxyMode::Blacklist;
+            }
+        }
     }
 
     // 阶段 3：[SPAWN_NEW_AND_PROBE]
@@ -2992,6 +3303,44 @@ fn handle_core_switch_unlocked(
                     st.observation_window = None;
                 }
                 st.emit_core_state(CoreState::Running, Some(new_pid));
+                if fallback_tun_to_tproxy {
+                    st.record_log(
+                        LogChannel::Firewall,
+                        "INFO",
+                        "切换至 meow 核心：已自动将代理方式从 MIXED/TUN 回落为 TPROXY",
+                    );
+                }
+                if (fallback_tun_to_tproxy || prev_engine != target_engine)
+                    && st.firewall.phase() == FirewallPhase::Ready
+                {
+                    let ctx = st.build_runtime_ctx();
+                    let fw_cfg = st.config.clone();
+                    match st.firewall.enable(&fw_cfg, &ctx) {
+                        Ok(_) => {
+                            st.emit_firewall_phase();
+                            st.record_log(
+                                LogChannel::Firewall,
+                                "INFO",
+                                format!(
+                                    "已按活跃核心 {} 同步重建防火墙规则（IPv6 DNS TPROXY -> {}）",
+                                    target_engine.as_str(),
+                                    helm_net::ipv6_dns_tproxy_port(&fw_cfg)
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            st.emit_firewall_phase();
+                            st.record_log(
+                                LogChannel::Firewall,
+                                "ERROR",
+                                format!(
+                                    "切换至 {} 后重建防火墙规则失败：{e}",
+                                    target_engine.as_str()
+                                ),
+                            );
+                        }
+                    }
+                }
                 st.record_log(
                     LogChannel::Mihomo,
                     "INFO",
@@ -3066,6 +3415,14 @@ fn handle_core_switch_unlocked(
                     );
                 };
                 let _ = st.core.stop();
+                if fallback_tun_to_tproxy {
+                    st.config.proxy.method = cfg_snapshot.proxy.method;
+                    st.config.proxy.mode = cfg_snapshot.proxy.mode;
+                    if let Some(ref snap_id) = tun_disable_snap_id {
+                        let tx = st.tx_manager_for(ConfigTarget::Clash);
+                        let _ = tx.rollback(Some(snap_id));
+                    }
+                }
                 st.config.core.engine = prev_engine;
                 let restored_cfg = st.config.clone();
                 st.core.update_config(restored_cfg);
@@ -4364,5 +4721,70 @@ while running:
             .expect("首选域名失败时应自动兜底 www.gstatic.com 并通过");
         assert_eq!(ver, "v1.19.34");
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn meow_rejects_mixed_and_tun_in_config_tx_and_sync_tun() {
+        let dir = tempfile::tempdir().unwrap();
+        let clash_dir = dir.path().join("clash");
+        fs::create_dir_all(&clash_dir).unwrap();
+        let clash_yaml = clash_dir.join("config.yaml");
+        let orig_yaml = "mixed-port: 7890\ntun:\n  enable: false\n  device: Meta\n";
+        fs::write(&clash_yaml, orig_yaml).unwrap();
+
+        let mut cfg = HelmdConfig::default();
+        cfg.paths.box_path = dir.path().to_string_lossy().to_string();
+        cfg.paths.run_path = dir.path().join("run").to_string_lossy().to_string();
+        cfg.core.engine = CoreEngine::Meow;
+        let helmd_path = dir.path().join("helmd.toml");
+        fs::write(&helmd_path, cfg.to_toml_string().unwrap()).unwrap();
+
+        let mut st = DaemonState::new(cfg.clone(), helmd_path);
+
+        // 1. config.tx_apply 提交 MIXED 必须被秒拒
+        let mut mixed_cfg = cfg.clone();
+        mixed_cfg.proxy.method = ProxyMethod::Mixed;
+        let (resp_mixed, _) = apply_config_tx(
+            &mut st,
+            1,
+            ConfigTxApplyParams {
+                target: ConfigTarget::Helmd,
+                content: mixed_cfg.to_toml_string().unwrap(),
+                dry_run: true,
+                expected_sha256: None,
+                reason: None,
+                normalize_groups: false,
+            },
+        );
+        let err_mixed = resp_mixed.error.expect("meow 下提交 MIXED 必须报错");
+        assert_eq!(err_mixed.code, RpcErrorCode::EConfigValidationFailed);
+        assert!(err_mixed.message.contains("meow 核心暂不支持 Android TUN"));
+
+        // 2. config.tx_apply 提交 mode = "core" (TUN) 必须被秒拒
+        let mut tun_cfg = cfg.clone();
+        tun_cfg.proxy.mode = ProxyMode::Core;
+        let (resp_tun, _) = apply_config_tx(
+            &mut st,
+            2,
+            ConfigTxApplyParams {
+                target: ConfigTarget::Helmd,
+                content: tun_cfg.to_toml_string().unwrap(),
+                dry_run: false,
+                expected_sha256: None,
+                reason: None,
+                normalize_groups: false,
+            },
+        );
+        let err_tun = resp_tun.error.expect("meow 下提交 TUN 必须报错");
+        assert_eq!(err_tun.code, RpcErrorCode::EConfigValidationFailed);
+        assert!(err_tun.message.contains("meow 核心暂不支持 Android TUN"));
+
+        // 3. sync_core_tun_for_firewall 在 meow + MIXED 下直接报错且不修改 config.yaml
+        st.config.proxy.method = ProxyMethod::Mixed;
+        let sync_err = st
+            .sync_core_tun_for_firewall()
+            .expect_err("meow 下同步 TUN 必须报错");
+        assert!(sync_err.contains("meow 核心暂不支持 Android TUN"));
+        assert_eq!(fs::read_to_string(&clash_yaml).unwrap(), orig_yaml);
     }
 }

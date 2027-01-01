@@ -10,8 +10,8 @@ use helm_proto::GateState;
 
 use crate::engine::EffectiveMethod;
 use crate::plan::{
-    should_enable_dns_forward, GateTarget, TableKind, FWMARK_HEX, FWMARK_PAIR_DEC, MANAGED_CHAINS,
-    ROUTE_TABLE_ID,
+    ipv6_dns_tproxy_port, should_enable_dns_forward, GateTarget, TableKind, FWMARK_HEX,
+    FWMARK_PAIR_DEC, MANAGED_CHAINS, ROUTE_TABLE_ID,
 };
 
 /// 单张 Netfilter 表的内存快照。
@@ -234,7 +234,7 @@ pub fn check_rules(cfg: &HelmdConfig, method: EffectiveMethod, dump: &NetStateDu
         if !dump.tun_device_present {
             missing.push(format!("tun:{dev}"));
         }
-        if cfg.hotspot.enable_ap_proxy {
+        if cfg.hotspot.any_share_proxy_enabled() {
             for pref in [5000, 5010, 5020, 5030, 5040, 5050, 6000, 7000, 8000] {
                 if !dump.routes.has_v4_rule_pref(pref) {
                     missing.push(format!("tun-ip-{pref}"));
@@ -402,11 +402,36 @@ pub fn check_rules(cfg: &HelmdConfig, method: EffectiveMethod, dump: &NetStateDu
             {
                 missing.push("redirect-v4-local".to_string());
             }
-            if method == EffectiveMethod::Mixed && cfg.hotspot.enable_ap_proxy {
+            if matches!(
+                method,
+                EffectiveMethod::Redirect | EffectiveMethod::RedirectFallback
+            ) {
+                if !dump
+                    .v6
+                    .has_jump(TableKind::Filter, "OUTPUT", "IPV6_DISABLE")
+                {
+                    missing.push("ip6/filter/OUTPUT/IPV6_DISABLE".to_string());
+                }
+                if !dump
+                    .v4
+                    .has_jump(TableKind::Filter, "OUTPUT", "HELM_REDIR_UDP_REJECT")
+                {
+                    missing.push("filter/OUTPUT/HELM_REDIR_UDP_REJECT".to_string());
+                }
+                if !dump
+                    .v4
+                    .has_jump(TableKind::Filter, "FORWARD", "HELM_REDIR_UDP_REJECT_FWD")
+                {
+                    missing.push("filter/FORWARD/HELM_REDIR_UDP_REJECT_FWD".to_string());
+                }
+            }
+            if method == EffectiveMethod::Mixed {
                 if !dump.tun_device_present {
                     missing.push(format!("tun:{dev}"));
                 }
-                check_tun_forward_present(&dump.v4, &dump.v6, dev, &mut missing);
+                if cfg.hotspot.any_share_proxy_enabled() {
+                    check_tun_forward_present(&dump.v4, &dump.v6, dev, &mut missing);
+                }
             }
         }
     }
@@ -502,7 +527,7 @@ pub fn check_rules(cfg: &HelmdConfig, method: EffectiveMethod, dump: &NetStateDu
         }
 
         if check_v6 && method == EffectiveMethod::Tproxy {
-            let tport = cfg.ports.tproxy_port;
+            let dns_tproxy_port = ipv6_dns_tproxy_port(cfg);
             if !dump
                 .v6
                 .has_jump(TableKind::Mangle, "OUTPUT", "CLASH_DNS_LOCAL")
@@ -520,7 +545,7 @@ pub fn check_rules(cfg: &HelmdConfig, method: EffectiveMethod, dump: &NetStateDu
                 .has_rule_matching(TableKind::Mangle, "CLASH_DNS_EXTERNAL", |r| {
                     rule_has_proto(r, "udp")
                         && r.contains("--dport 53")
-                        && rule_has_tproxy(r, tport)
+                        && rule_has_tproxy(r, dns_tproxy_port)
                 })
             {
                 missing.push("dns-v6-external".to_string());
@@ -781,5 +806,144 @@ mod tests {
             .iter()
             .any(|i| i == "v4/filter/HELM_BLOCK"));
         assert!(dirty_report.issues.iter().any(|i| i == "ip-rule-2024"));
+    }
+
+    #[test]
+    fn check_rules_passes_for_redirect_with_ipv6_disable_and_udp_reject() {
+        let mut cfg = HelmdConfig::default();
+        cfg.routing.ipv6 = true;
+        let ctx = FirewallRuntimeContext {
+            core_uid_gid: Some((0, 3005)),
+            ..Default::default()
+        };
+        let plan = build_rule_plan(&cfg, EffectiveMethod::Redirect, &ctx);
+        let v4_save = simulate_iptables_save_from_restore(&plan.v4.render());
+        let v6_save = simulate_iptables_save_from_restore(&plan.v6.render());
+
+        let dump = NetStateDump {
+            v4: IptablesSnapshot::parse(&v4_save),
+            v6: IptablesSnapshot::parse(&v6_save),
+            routes: RouteRuleSnapshot::default(),
+            tun_device_present: false,
+        };
+        let report = check_rules(&cfg, EffectiveMethod::Redirect, &dump);
+        assert!(
+            report.ok,
+            "REDIRECT 规则自检应通过，实际缺失：{:?}",
+            report.issues
+        );
+
+        let leftover_dump = NetStateDump {
+            v4: IptablesSnapshot::parse(
+                "*filter\n:HELM_REDIR_UDP_REJECT - [0:0]\n:HELM_REDIR_UDP_REJECT_FWD - [0:0]\nCOMMIT\n",
+            ),
+            v6: IptablesSnapshot::default(),
+            routes: RouteRuleSnapshot::default(),
+            tun_device_present: false,
+        };
+        let clean = check_clean(&cfg, &leftover_dump);
+        assert!(!clean.ok);
+        assert!(clean
+            .issues
+            .iter()
+            .any(|i| i == "v4/filter/HELM_REDIR_UDP_REJECT"));
+        assert!(clean
+            .issues
+            .iter()
+            .any(|i| i == "v4/filter/HELM_REDIR_UDP_REJECT_FWD"));
+
+        // 缺少 FORWARD 链跳转时应准确上报缺失
+        let v4_missing_fwd: String = v4_save
+            .lines()
+            .filter(|line| {
+                !(line.starts_with("-A FORWARD ") && line.contains("-j HELM_REDIR_UDP_REJECT_FWD"))
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let missing_fwd_dump = NetStateDump {
+            v4: IptablesSnapshot::parse(&v4_missing_fwd),
+            v6: IptablesSnapshot::parse(&v6_save),
+            routes: RouteRuleSnapshot::default(),
+            tun_device_present: false,
+        };
+        let missing_fwd_report = check_rules(&cfg, EffectiveMethod::Redirect, &missing_fwd_dump);
+        assert!(!missing_fwd_report.ok);
+        assert!(missing_fwd_report
+            .issues
+            .iter()
+            .any(|i| i == "filter/FORWARD/HELM_REDIR_UDP_REJECT_FWD"));
+    }
+
+    #[test]
+    fn check_rules_requires_tun_device_for_mixed_even_when_ap_proxy_disabled() {
+        let mut cfg = HelmdConfig::default();
+        cfg.hotspot.enable_ap_proxy = false;
+        let ctx = FirewallRuntimeContext {
+            core_uid_gid: Some((0, 3005)),
+            ..Default::default()
+        };
+        let plan = build_rule_plan(&cfg, EffectiveMethod::Mixed, &ctx);
+        let v4_save = simulate_iptables_save_from_restore(&plan.v4.render());
+        let v6_save = simulate_iptables_save_from_restore(&plan.v6.render());
+
+        let dump_no_tun = NetStateDump {
+            v4: IptablesSnapshot::parse(&v4_save),
+            v6: IptablesSnapshot::parse(&v6_save),
+            routes: RouteRuleSnapshot::default(),
+            tun_device_present: false,
+        };
+        let report = check_rules(&cfg, EffectiveMethod::Mixed, &dump_no_tun);
+        assert!(!report.ok);
+        assert!(report.issues.iter().any(|i| i == "tun:Meta"));
+
+        let dump_with_tun = NetStateDump {
+            tun_device_present: true,
+            ..dump_no_tun
+        };
+        let ok_report = check_rules(&cfg, EffectiveMethod::Mixed, &dump_with_tun);
+        assert!(
+            ok_report.ok,
+            "MIXED 且 Meta 存在时自检应通过，实际缺失：{:?}",
+            ok_report.issues
+        );
+    }
+
+    #[test]
+    fn check_rules_validates_ipv6_dns_port_per_active_engine() {
+        let ctx = FirewallRuntimeContext {
+            core_uid_gid: Some((0, 3005)),
+            ..Default::default()
+        };
+        let routes = RouteRuleSnapshot {
+            v4_rules: "2024:\tfrom all fwmark 0x1000000/0x1000000 lookup 2024\n".to_string(),
+            v6_rules: "2024:\tfrom all fwmark 0x1000000/0x1000000 lookup 2024\n".to_string(),
+            v4_table_2024: "local default dev lo scope host\n".to_string(),
+            v6_table_2024: "local default dev lo scope host\n".to_string(),
+        };
+
+        let mut meow_cfg = HelmdConfig::default();
+        meow_cfg.core.engine = helm_config::CoreEngine::Meow;
+        let meow_plan = build_rule_plan(&meow_cfg, EffectiveMethod::Tproxy, &ctx);
+        let meow_dump = NetStateDump {
+            v4: IptablesSnapshot::parse(&simulate_iptables_save_from_restore(
+                &meow_plan.v4.render(),
+            )),
+            v6: IptablesSnapshot::parse(&simulate_iptables_save_from_restore(
+                &meow_plan.v6.render(),
+            )),
+            routes: routes.clone(),
+            tun_device_present: false,
+        };
+        assert!(
+            check_rules(&meow_cfg, EffectiveMethod::Tproxy, &meow_dump).ok,
+            "meow 核心下 1053 端口规则巡检应通过"
+        );
+
+        // 若把 meow 的 1053 规则拿给 mihomo 巡检，必须报 dns-v6-external 缺失
+        let mut mihomo_cfg = HelmdConfig::default();
+        mihomo_cfg.core.engine = helm_config::CoreEngine::Mihomo;
+        let mismatch = check_rules(&mihomo_cfg, EffectiveMethod::Tproxy, &meow_dump);
+        assert!(!mismatch.ok);
+        assert!(mismatch.issues.iter().any(|i| i == "dns-v6-external"));
     }
 }

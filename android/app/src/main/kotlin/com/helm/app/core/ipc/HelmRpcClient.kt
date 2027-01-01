@@ -22,6 +22,8 @@ import com.helm.app.core.proto.DaemonEvent
 import com.helm.app.core.proto.DynamicRuleApplyParams
 import com.helm.app.core.proto.DynamicRuleApplyResult
 import com.helm.app.core.proto.DynamicRuleListResult
+import com.helm.app.core.proto.DynamicRulePromoteParams
+import com.helm.app.core.proto.DynamicRulePromoteResult
 import com.helm.app.core.proto.DynamicRuleResetParams
 import com.helm.app.core.proto.DynamicRuleResetResult
 import com.helm.app.core.proto.DynamicRuleUndoParams
@@ -422,6 +424,23 @@ class HelmRpcClient(
             timeoutMs = 15_000L,
         )
 
+    suspend fun promoteDynamicRule(
+        recordId: String,
+        closeMatchingConns: Boolean = true,
+    ): DynamicRulePromoteResult =
+        callTyped(
+            "rules.dynamic_promote",
+            HelmJson.encodeToJsonElement(
+                DynamicRulePromoteParams.serializer(),
+                DynamicRulePromoteParams(
+                    recordId = recordId,
+                    closeMatchingConns = closeMatchingConns,
+                ),
+            ),
+            DynamicRulePromoteResult.serializer(),
+            timeoutMs = 15_000L,
+        )
+
     suspend fun subscribeEvents(
         topics: List<String> = emptyList(),
         logChannels: List<LogChannel> = emptyList(),
@@ -452,8 +471,10 @@ class HelmRpcClient(
     suspend fun serviceAction(action: String): JsonObject =
         callTyped("service.$action", null, JsonObject.serializer(), timeoutMs = 15_000L)
 
-    suspend fun firewallAction(action: String): JsonObject =
-        callTyped("firewall.$action", null, JsonObject.serializer(), timeoutMs = 15_000L)
+    suspend fun firewallAction(action: String): JsonObject {
+        val timeout = if (action == "enable" || action == "renew") 25_000L else 15_000L
+        return callTyped("firewall.$action", null, JsonObject.serializer(), timeoutMs = timeout)
+    }
 
     suspend fun checkFirewall(action: String = "check"): FirewallCheckResult =
         callTyped("firewall.$action", null, FirewallCheckResult.serializer(), timeoutMs = 10_000L)

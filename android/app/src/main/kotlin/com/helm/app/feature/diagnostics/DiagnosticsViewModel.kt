@@ -13,6 +13,7 @@ import com.helm.app.core.proto.FirewallCheckResult
 import com.helm.app.core.proto.FirewallRepairResult
 import com.helm.app.core.proto.LogChannel
 import com.helm.app.core.proto.LogTailChannel
+import com.helm.app.core.proto.StatusSnapshot
 import com.helm.app.core.proto.formatCoreEngineLabel
 import com.helm.app.data.DiagnosticsRepository
 import com.helm.app.data.StatusRepository
@@ -61,9 +62,10 @@ data class DiagnosticsUiState(
     val pendingSwitchTarget: String? = null,
     val lastCoreRollbackReason: String? = null,
     val coreSwitchSupported: Boolean = false,
+    val runtimeStatus: StatusSnapshot? = null,
 ) {
     val activeEngine: String
-        get() = coreEngines?.activeEngine ?: "mihomo"
+        get() = coreEngines?.activeEngine ?: runtimeStatus?.coreEngine ?: "mihomo"
 
     val activeEngineLabel: String
         get() = formatCoreEngineLabel(activeEngine)
@@ -73,6 +75,9 @@ data class DiagnosticsUiState(
 
     val meowEngineInfo: CoreEngineInfo?
         get() = coreEngines?.engines?.firstOrNull { it.engine.equals("meow", ignoreCase = true) }
+
+    val activeEngineInfo: CoreEngineInfo?
+        get() = coreEngines?.engines?.firstOrNull { it.engine.equals(activeEngine, ignoreCase = true) }
 
     val isMeowAvailable: Boolean
         get() = meowEngineInfo?.available == true
@@ -106,6 +111,7 @@ class DiagnosticsViewModel(
     private var logFlushJob: Job? = null
     private var tailLoadJob: Job? = null
     private var enginesLoadJob: Job? = null
+    private var statusLoadJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -118,6 +124,9 @@ class DiagnosticsViewModel(
                         isOfflineFallback = offline,
                         coreSwitchSupported = supported,
                     )
+                }
+                if (connected != null && !offline) {
+                    refreshRuntimeStatus()
                 }
                 if (supported && !offline) {
                     refreshCoreEngines(silent = true)
@@ -142,17 +151,32 @@ class DiagnosticsViewModel(
                         }
                         scheduleLiveLogFlush()
                     }
+                    is DaemonEventPayload.CoreStateChanged,
+                    is DaemonEventPayload.FirewallPhaseChanged -> {
+                        refreshRuntimeStatus()
+                    }
                     is DaemonEventPayload.CoreRolledBack -> {
                         val fromLabel = formatCoreEngineLabel(payload.from)
                         val toLabel = formatCoreEngineLabel(payload.to)
                         val summary = "$fromLabel 已自动回滚至 $toLabel：${payload.reason}"
                         _uiState.update { it.copy(lastCoreRollbackReason = summary) }
                         _messages.trySend(summary)
+                        refreshRuntimeStatus()
                         refreshCoreEnginesIfSupported()
                     }
                     else -> Unit
                 }
             }
+        }
+    }
+
+    fun refreshRuntimeStatus() {
+        statusLoadJob?.cancel()
+        statusLoadJob = viewModelScope.launch {
+            runSuspendCatching { statusRepo.fetchStatus() }
+                .onSuccess { snap ->
+                    _uiState.update { it.copy(runtimeStatus = snap) }
+                }
         }
     }
 
@@ -326,11 +350,7 @@ class DiagnosticsViewModel(
             _messages.trySend("未检测到 meow 内核二进制，无法切换")
             return
         }
-        if (normalized == "meow") {
-            _uiState.update { it.copy(pendingSwitchTarget = "meow") }
-        } else {
-            executeSwitchCore(normalized)
-        }
+        _uiState.update { it.copy(pendingSwitchTarget = normalized) }
     }
 
     fun dismissSwitchCoreDialog() {
@@ -375,6 +395,7 @@ class DiagnosticsViewModel(
                 _messages.trySend(msg)
             } finally {
                 _uiState.update { it.copy(isSwitchingCore = false, busyAction = null) }
+                refreshRuntimeStatus()
                 refreshCoreEnginesIfSupported()
                 val curTab = _uiState.value.selectedLogTab
                 if (curTab == LogViewTab.MIHOMO || curTab == LogViewTab.MIHOMO_ERROR) {

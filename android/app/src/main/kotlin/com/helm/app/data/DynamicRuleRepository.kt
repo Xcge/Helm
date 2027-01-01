@@ -8,6 +8,7 @@ import com.helm.app.core.proto.DynamicRuleApplyParams
 import com.helm.app.core.proto.DynamicRuleApplyResult
 import com.helm.app.core.proto.DynamicRuleListResult
 import com.helm.app.core.proto.DynamicRuleMatchType
+import com.helm.app.core.proto.DynamicRulePromoteResult
 import com.helm.app.core.proto.DynamicRuleResetResult
 import com.helm.app.core.proto.DynamicRuleUndoResult
 import java.net.NetworkInterface
@@ -29,6 +30,7 @@ data class ActiveConnectionsSnapshot(
 class DynamicRuleRepository(
     private val rpcClient: HelmRpcClient,
     private val gateway: MihomoGateway,
+    private val hotspotAliasStore: HotspotAliasStore = InMemoryHotspotAliasStore(),
     private val localIpsProvider: () -> Set<String> = ::readDeviceLocalIps,
 ) {
     suspend fun fetchActiveConnections(
@@ -43,7 +45,10 @@ class DynamicRuleRepository(
         }
 
         val connsResp = connsDeferred.await()
-        val neighborsByIp = neighborsDeferred.await().associateBy { it.ip }
+        val neighborsList = neighborsDeferred.await()
+        val neighborsByIp = ConnectionResolver.indexNeighborsByIp(neighborsList)
+        val ipv4ByMac = ConnectionResolver.buildIpv4ByMac(neighborsList)
+        val aliasesByMac = hotspotAliasStore.loadAll()
         val localIps = localIpsDeferred.await()
 
         val resolved = withContext(Dispatchers.Default) {
@@ -53,6 +58,8 @@ class DynamicRuleRepository(
                     appLabelMap = appLabelMap,
                     neighborsByIp = neighborsByIp,
                     localIps = localIps,
+                    deviceAliasesByMac = aliasesByMac,
+                    ipv4ByMac = ipv4ByMac,
                 )
             }
         }
@@ -63,6 +70,12 @@ class DynamicRuleRepository(
             connections = resolved,
         )
     }
+
+    fun setHotspotDeviceAlias(mac: String, alias: String?) {
+        hotspotAliasStore.setAlias(mac, alias)
+    }
+
+    fun getHotspotDeviceAliases(): Map<String, String> = hotspotAliasStore.loadAll()
 
     suspend fun listDynamicRules(): DynamicRuleListResult = rpcClient.listDynamicRules()
 
@@ -95,6 +108,11 @@ class DynamicRuleRepository(
         closeMatchingConns: Boolean = true,
     ): DynamicRuleResetResult = rpcClient.resetDynamicRules(closeMatchingConns)
 
+    suspend fun promoteDynamicRule(
+        recordId: String,
+        closeMatchingConns: Boolean = true,
+    ): DynamicRulePromoteResult = rpcClient.promoteDynamicRule(recordId, closeMatchingConns)
+
     suspend fun closeConnection(id: String) = gateway.closeConnection(id)
 
     suspend fun closeAllConnections() = gateway.closeAllConnections()
@@ -110,7 +128,7 @@ class DynamicRuleRepository(
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val hostAddr = addrs.nextElement().hostAddress ?: continue
-                    result.add(hostAddr.substringBefore('%'))
+                    result.add(ConnectionResolver.normalizeIpKey(hostAddr))
                 }
             }
             return result

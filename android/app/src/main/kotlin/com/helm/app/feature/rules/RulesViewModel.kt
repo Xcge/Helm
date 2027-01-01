@@ -12,11 +12,13 @@ import com.helm.app.data.ActiveConnectionUi
 import com.helm.app.data.AppFilterItem
 import com.helm.app.data.AppFilterRepository
 import com.helm.app.data.ConfigRepository
+import com.helm.app.data.ConnectionResolver
 import com.helm.app.data.ConnectionSourceKind
 import com.helm.app.data.DynamicRuleRepository
 import com.helm.app.data.NetworkPolicySettings
 import com.helm.app.data.RuleProviderUi
 import com.helm.app.data.StatusRepository
+import com.helm.app.data.normalizeMacKey
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -81,6 +83,7 @@ data class RulesUiState(
     val newSsidInput: String = "",
     val mihomoRules: List<MihomoRuleItem> = emptyList(),
     val ruleProviders: List<RuleProviderUi> = emptyList(),
+    val ruleProvidersLoaded: Boolean = false,
     val ruleQuery: String = "",
     val isLoading: Boolean = false,
     val busyAction: String? = null,
@@ -114,7 +117,7 @@ data class RulesUiState(
             return activeConnections.filter { conn ->
                 val matchesFilter = when (connectionFilter) {
                     ConnectionFilter.ALL -> true
-                    ConnectionFilter.PROXY -> !conn.isDirect
+                    ConnectionFilter.PROXY -> !conn.isDirect && !conn.isDnsHijack
                     ConnectionFilter.DIRECT -> conn.isDirect
                     ConnectionFilter.HOTSPOT -> conn.source.kind == ConnectionSourceKind.EXTERNAL_DEVICE
                     ConnectionFilter.UNKNOWN -> conn.source.kind == ConnectionSourceKind.SYSTEM_UNKNOWN
@@ -123,6 +126,8 @@ data class RulesUiState(
                 if (q.isEmpty()) return@filter true
                 conn.source.label.lowercase().contains(q) ||
                     conn.source.subLabel.orEmpty().lowercase().contains(q) ||
+                    conn.source.mac.orEmpty().lowercase().contains(q) ||
+                    conn.source.deviceIpv4.orEmpty().lowercase().contains(q) ||
                     conn.host.lowercase().contains(q) ||
                     conn.destinationIp.lowercase().contains(q) ||
                     conn.sourceIp.lowercase().contains(q) ||
@@ -357,6 +362,48 @@ class RulesViewModel(
         _uiState.update { it.copy(connectionFilter = filter) }
     }
 
+    /** 按 MAC 保存或清除热点设备备注名，并立即刷新当前连接列表展示。 */
+    fun setHotspotDeviceAlias(mac: String, alias: String) {
+        val macKey = normalizeMacKey(mac)
+        if (macKey.isEmpty()) return
+        val cleaned = alias.trim().take(32)
+        dynamicRuleRepo.setHotspotDeviceAlias(macKey, cleaned)
+
+        _uiState.update { st ->
+            st.copy(
+                activeConnections = st.activeConnections.map { conn ->
+                    if (conn.source.kind == ConnectionSourceKind.EXTERNAL_DEVICE &&
+                        conn.source.mac?.let(::normalizeMacKey) == macKey
+                    ) {
+                        val nextAlias = cleaned.takeIf { it.isNotEmpty() }
+                        val nextLabel = ConnectionResolver.formatHotspotLabel(
+                            sourceIp = conn.sourceIp,
+                            mac = conn.source.mac,
+                            customAlias = nextAlias,
+                        )
+                        conn.copy(
+                            source = conn.source.copy(
+                                label = nextLabel,
+                                customAlias = nextAlias,
+                            ),
+                        )
+                    } else {
+                        conn
+                    }
+                },
+            )
+        }
+
+        if (cleaned.isNotEmpty()) {
+            _messages.trySend("已备注热点设备：$cleaned")
+        } else {
+            _messages.trySend("已清除热点设备备注")
+        }
+        viewModelScope.launch {
+            fetchConnectionsOnce(showLoading = false)
+        }
+    }
+
     /** 一键将单条连接切换为直连或代理（支持默认粒度与展开自定义粒度）。 */
     fun switchConnectionRule(
         conn: ActiveConnectionUi,
@@ -435,11 +482,22 @@ class RulesViewModel(
     }
 
     fun undoDynamicRule(recordId: String) {
-        runBusy("正在撤销动态规则...") {
+        runBusy("正在撤销临时变更...") {
             val res = dynamicRuleRepo.undoDynamicRule(recordId, closeMatchingConns = true)
             refreshDynamicRulesSync()
             fetchConnectionsOnce(showLoading = false)
-            _messages.trySend("已撤销规则（断开 ${res.closedConns} 条旧连接）")
+            _messages.trySend("已撤销临时变更（断开 ${res.closedConns} 条旧连接）")
+        }
+    }
+
+    fun promoteDynamicRule(recordId: String) {
+        runBusy("正在永久保存规则...") {
+            val res = dynamicRuleRepo.promoteDynamicRule(recordId, closeMatchingConns = true)
+            refreshDynamicRulesSync()
+            fetchConnectionsOnce(showLoading = false)
+            val groupLabel = if (res.action == DynamicRuleAction.DIRECT) "永久直连" else "永久代理"
+            val reloadHint = if (res.reloaded) "已生效" else "已落盘"
+            _messages.trySend("已永久保存至$groupLabel：${res.ruleLine}（$reloadHint，已从临时变更清理）")
         }
     }
 
@@ -453,11 +511,11 @@ class RulesViewModel(
 
     fun confirmResetDynamicRules() {
         _uiState.update { it.copy(showResetAuditConfirm = false) }
-        runBusy("正在一键恢复全部动态规则...") {
+        runBusy("正在一键恢复全部临时变更...") {
             val res = dynamicRuleRepo.resetDynamicRules(closeMatchingConns = true)
             refreshDynamicRulesSync()
             fetchConnectionsOnce(showLoading = false)
-            _messages.trySend("已清空 ${res.clearedCount} 条动态规则并恢复默认分流")
+            _messages.trySend("已清空 ${res.clearedCount} 条临时变更并恢复默认分流")
         }
     }
 
@@ -556,13 +614,32 @@ class RulesViewModel(
                 rules to providers
             }.onSuccess { (rules, providers) ->
                 _uiState.update {
-                    it.copy(mihomoRules = rules, ruleProviders = providers, isLoading = false, rulesErrorMessage = null)
+                    it.copy(
+                        mihomoRules = rules,
+                        ruleProviders = providers,
+                        ruleProvidersLoaded = true,
+                        isLoading = false,
+                        rulesErrorMessage = null,
+                    )
                 }
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(isLoading = false, rulesErrorMessage = err.message ?: "读取分流规则失败（请确认核心正在运行）")
                 }
             }
+        }
+    }
+
+    /** 静默按需加载规则集数量（供诊断页「运行概况」卡片透传展示，不干扰规则页加载态）。 */
+    fun ensureRuleProvidersLoaded() {
+        if (_uiState.value.ruleProvidersLoaded && _uiState.value.ruleProviders.isNotEmpty()) return
+        viewModelScope.launch {
+            runSuspendCatching { configRepo.fetchRuleProviders() }
+                .onSuccess { providers ->
+                    _uiState.update {
+                        it.copy(ruleProviders = providers, ruleProvidersLoaded = true)
+                    }
+                }
         }
     }
 

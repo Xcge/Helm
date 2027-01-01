@@ -277,6 +277,12 @@ class OverviewViewModel(
     }
 
     fun selectProxyMethod(option: ProxyMethodOption) {
+        if (_uiState.value.status?.coreEngine.equals("meow", ignoreCase = true) &&
+            (option == ProxyMethodOption.MIXED || option == ProxyMethodOption.TUN)
+        ) {
+            _messages.trySend("当前核心 meow 仅支持 TPROXY / REDIRECT；如需 MIXED / TUN 请切换至 mihomo 核心")
+            return
+        }
         if (option == _uiState.value.activeMethod) return
         runAction("正在切换为 ${option.label}...") {
             val next = statusRepo.setProxyMethod(option)

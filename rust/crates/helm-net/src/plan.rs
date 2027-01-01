@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use helm_config::{HelmdConfig, ProxyMode};
+use helm_config::{CoreEngine, HelmdConfig, ProxyMode};
 use helm_proto::GateState;
 use ipnet::{Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,8 @@ pub const MANAGED_CHAINS: &[&str] = &[
     "AP_DNS6_BYPASS",
     "IPV6_DISABLE",
     "IPV6_DISABLE_FWD",
+    "HELM_REDIR_UDP_REJECT",
+    "HELM_REDIR_UDP_REJECT_FWD",
     "HELM_TPROXY_PROBE",
 ];
 
@@ -168,6 +170,16 @@ pub fn should_enable_dns_forward(cfg: &HelmdConfig) -> bool {
     cfg.core.bin_name == "clash" || (cfg.core.bin_name == "mihomo" && cfg.core.mihomo_dns_forward)
 }
 
+/// 计算 IPv6 `CLASH_DNS_EXTERNAL` TPROXY 目标端口：
+/// - `meow` 核心原生支持双栈透明 UDP DNS（`[::]:1053`），直送 `clash_dns_port`，避免进入主 TPROXY 口堆积 `DNS_Hijack` 伪连接；
+/// - `mihomo` 核心的 DNS 监听口不支持 TPROXY 直送，回退至主 `tproxy_port`（1536）保证兼容不断网。
+pub fn ipv6_dns_tproxy_port(cfg: &HelmdConfig) -> u16 {
+    match cfg.core.engine {
+        CoreEngine::Meow => cfg.ports.clash_dns_port,
+        CoreEngine::Mihomo => cfg.ports.tproxy_port,
+    }
+}
+
 /// 根据强类型配置与运行时上下文（UID/GID、本机 IP、过滤名单、断网名单）构建统一 `RulePlan`。
 pub fn build_rule_plan(
     cfg: &HelmdConfig,
@@ -191,7 +203,7 @@ pub fn build_rule_plan(
         || ctx.tun_device_present;
 
     if tun_active {
-        if !cfg.hotspot.enable_ap_proxy
+        if !cfg.hotspot.any_share_proxy_enabled()
             && (cfg.proxy.mode == ProxyMode::Core || method == EffectiveMethod::Mixed)
         {
             plan.needs_tun_bypass_rules = true;
@@ -231,17 +243,26 @@ pub fn build_rule_plan(
         f6.push_rule(format!("-I FORWARD -i {dev} -j ACCEPT"));
     }
 
-    // 热点直连 DNS 旁路（enable_ap_proxy = false）
-    if !cfg.hotspot.enable_ap_proxy
-        && !cfg.hotspot.ap_list.is_empty()
-        && should_enable_dns_forward(cfg)
-    {
-        append_ap_dns_bypass(cfg, &mut plan);
+    // 共享直连 DNS 旁路（未开启代理的 Wi-Fi 热点 / USB / 蓝牙网口组）
+    let bypassed_share_ifaces = cfg.hotspot.bypassed_share_ifaces();
+    if !bypassed_share_ifaces.is_empty() && should_enable_dns_forward(cfg) {
+        append_ap_dns_bypass(cfg, &bypassed_share_ifaces, &mut plan);
     }
 
-    // IPv6 禁用保护链（ipv6 = false）
-    if !cfg.routing.ipv6 {
+    let is_pure_redirect = cfg.proxy.mode != ProxyMode::Core
+        && matches!(
+            method,
+            EffectiveMethod::Redirect | EffectiveMethod::RedirectFallback
+        );
+
+    // IPv6 禁用保护链（ipv6 = false，或纯 REDIRECT 模式防 Fake-IPv6 黑洞）
+    if !cfg.routing.ipv6 || is_pure_redirect {
         append_ipv6_disable_filter(cfg, ctx, &mut plan.v6);
+    }
+
+    // 纯 REDIRECT 模式下拒绝发往 Fake-IPv4 的非 53 UDP（如 QUIC/HTTP3），促使客户端快速回落 TCP
+    if is_pure_redirect {
+        append_redirect_fake_udp_reject(cfg, ctx, &mut plan.v4);
     }
 
     // UID 断网链（HELM_BLOCK，替代 box.block）
@@ -306,17 +327,15 @@ fn build_tproxy_v4(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut R
             "-A BOX_EXTERNAL -p udp -i lo -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
             cfg.ports.tproxy_port
         ));
-        if cfg.hotspot.enable_ap_proxy {
-            for ap in &cfg.hotspot.ap_list {
-                m.push_rule(format!(
-                    "-A BOX_EXTERNAL -p tcp -i {ap} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
-                    cfg.ports.tproxy_port
-                ));
-                m.push_rule(format!(
-                    "-A BOX_EXTERNAL -p udp -i {ap} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
-                    cfg.ports.tproxy_port
-                ));
-            }
+        for iface in cfg.hotspot.proxied_share_ifaces() {
+            m.push_rule(format!(
+                "-A BOX_EXTERNAL -p tcp -i {iface} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+                cfg.ports.tproxy_port
+            ));
+            m.push_rule(format!(
+                "-A BOX_EXTERNAL -p udp -i {iface} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+                cfg.ports.tproxy_port
+            ));
         }
 
         // BOX_LOCAL：首条门控 -> IKE/NAT-T -> 核心进程豁免 -> CONNMARK 还原 -> DNS -> 出站豁免 -> 内网/本机 -> 分流打标 -> CONNMARK 保存
@@ -452,17 +471,16 @@ fn build_tproxy_v6(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut R
             "-A BOX_EXTERNAL -d {fake6} -p udp -i lo -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
             cfg.ports.tproxy_port
         ));
-        if cfg.hotspot.enable_ap_proxy {
-            for ap in &cfg.hotspot.ap_list {
-                m.push_rule(format!(
-                    "-A BOX_EXTERNAL -d {fake6} -p tcp -i {ap} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
-                    cfg.ports.tproxy_port
-                ));
-                m.push_rule(format!(
-                    "-A BOX_EXTERNAL -d {fake6} -p udp -i {ap} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
-                    cfg.ports.tproxy_port
-                ));
-            }
+        let proxied_share_ifaces = cfg.hotspot.proxied_share_ifaces();
+        for iface in &proxied_share_ifaces {
+            m.push_rule(format!(
+                "-A BOX_EXTERNAL -d {fake6} -p tcp -i {iface} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+                cfg.ports.tproxy_port
+            ));
+            m.push_rule(format!(
+                "-A BOX_EXTERNAL -d {fake6} -p udp -i {iface} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+                cfg.ports.tproxy_port
+            ));
         }
 
         for subnet6 in &cfg.routing.intranet6 {
@@ -480,17 +498,15 @@ fn build_tproxy_v6(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut R
             "-A BOX_EXTERNAL -p udp -i lo -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
             cfg.ports.tproxy_port
         ));
-        if cfg.hotspot.enable_ap_proxy {
-            for ap in &cfg.hotspot.ap_list {
-                m.push_rule(format!(
-                    "-A BOX_EXTERNAL -p tcp -i {ap} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
-                    cfg.ports.tproxy_port
-                ));
-                m.push_rule(format!(
-                    "-A BOX_EXTERNAL -p udp -i {ap} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
-                    cfg.ports.tproxy_port
-                ));
-            }
+        for iface in &proxied_share_ifaces {
+            m.push_rule(format!(
+                "-A BOX_EXTERNAL -p tcp -i {iface} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+                cfg.ports.tproxy_port
+            ));
+            m.push_rule(format!(
+                "-A BOX_EXTERNAL -p udp -i {iface} -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+                cfg.ports.tproxy_port
+            ));
         }
 
         // BOX_LOCAL (IPv6)
@@ -541,14 +557,12 @@ fn build_tproxy_v6(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut R
 
         if need_dns {
             m.push_rule("-A CLASH_DNS_EXTERNAL -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
-            if !cfg.hotspot.enable_ap_proxy {
-                for ap in &cfg.hotspot.ap_list {
-                    m.push_rule(format!("-A CLASH_DNS_EXTERNAL -i {ap} -j RETURN"));
-                }
+            for iface in cfg.hotspot.bypassed_share_ifaces() {
+                m.push_rule(format!("-A CLASH_DNS_EXTERNAL -i {iface} -j RETURN"));
             }
             m.push_rule(format!(
                 "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
-                cfg.ports.tproxy_port
+                ipv6_dns_tproxy_port(cfg)
             ));
 
             m.push_rule("-A CLASH_DNS_LOCAL -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
@@ -629,13 +643,11 @@ fn build_redirect_v4(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut
             "-A BOX_EXTERNAL -p tcp -i lo -j REDIRECT --to-ports {}",
             cfg.ports.redir_port
         ));
-        if cfg.hotspot.enable_ap_proxy {
-            for ap in &cfg.hotspot.ap_list {
-                n.push_rule(format!(
-                    "-A BOX_EXTERNAL -p tcp -i {ap} -j REDIRECT --to-ports {}",
-                    cfg.ports.redir_port
-                ));
-            }
+        for iface in cfg.hotspot.proxied_share_ifaces() {
+            n.push_rule(format!(
+                "-A BOX_EXTERNAL -p tcp -i {iface} -j REDIRECT --to-ports {}",
+                cfg.ports.redir_port
+            ));
         }
 
         n.push_rule("-A BOX_LOCAL -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
@@ -644,6 +656,8 @@ fn build_redirect_v4(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut
                 "-A BOX_LOCAL -m owner --uid-owner {uid} --gid-owner {gid} -j RETURN"
             ));
         }
+        n.push_rule("-A BOX_LOCAL -p udp --dport 53 -j RETURN");
+        n.push_rule("-A BOX_LOCAL -p tcp --dport 53 -j RETURN");
         for ignore in &cfg.routing.ignore_out_list {
             n.push_rule(format!("-A BOX_LOCAL -o {ignore} -j RETURN"));
         }
@@ -764,10 +778,8 @@ fn append_nat_dns_chains(
     n.declare_chain("HELM_GATE_ON");
 
     n.push_rule("-A CLASH_DNS_EXTERNAL -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
-    if !cfg.hotspot.enable_ap_proxy {
-        for ap in &cfg.hotspot.ap_list {
-            n.push_rule(format!("-A CLASH_DNS_EXTERNAL -i {ap} -j RETURN"));
-        }
+    for iface in cfg.hotspot.bypassed_share_ifaces() {
+        n.push_rule(format!("-A CLASH_DNS_EXTERNAL -i {iface} -j RETURN"));
     }
     n.push_rule(format!(
         "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports {}",
@@ -808,17 +820,17 @@ fn append_input_filter(batch: &mut RestoreBatch, gates: &mut Vec<GateTarget>, fa
     gates.push(GateTarget::new(TableKind::Filter, "BOX_INPUT_FILTER"));
 }
 
-fn append_ap_dns_bypass(cfg: &HelmdConfig, plan: &mut RulePlan) {
+fn append_ap_dns_bypass(cfg: &HelmdConfig, bypassed_ifaces: &[String], plan: &mut RulePlan) {
     let n = plan.v4.table_mut(TableKind::Nat);
     n.declare_chain("AP_DNS_BYPASS");
     if let Some(IpAddr::V4(dns_v4)) = cfg.hotspot.ap_bypass_dns {
-        for ap in &cfg.hotspot.ap_list {
+        for iface in bypassed_ifaces {
             for priv_cidr in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
                 n.push_rule(format!(
-                    "-A AP_DNS_BYPASS -i {ap} -d {priv_cidr} -p udp --dport 53 -j DNAT --to-destination {dns_v4}:53"
+                    "-A AP_DNS_BYPASS -i {iface} -d {priv_cidr} -p udp --dport 53 -j DNAT --to-destination {dns_v4}:53"
                 ));
                 n.push_rule(format!(
-                    "-A AP_DNS_BYPASS -i {ap} -d {priv_cidr} -p tcp --dport 53 -j DNAT --to-destination {dns_v4}:53"
+                    "-A AP_DNS_BYPASS -i {iface} -d {priv_cidr} -p tcp --dport 53 -j DNAT --to-destination {dns_v4}:53"
                 ));
             }
         }
@@ -828,12 +840,12 @@ fn append_ap_dns_bypass(cfg: &HelmdConfig, plan: &mut RulePlan) {
     if cfg.routing.ipv6 {
         let f6 = plan.v6.table_mut(TableKind::Filter);
         f6.declare_chain("AP_DNS6_BYPASS");
-        for ap in &cfg.hotspot.ap_list {
+        for iface in bypassed_ifaces {
             f6.push_rule(format!(
-                "-A AP_DNS6_BYPASS -i {ap} -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable"
+                "-A AP_DNS6_BYPASS -i {iface} -p udp --dport 53 -j REJECT --reject-with icmp6-port-unreachable"
             ));
             f6.push_rule(format!(
-                "-A AP_DNS6_BYPASS -i {ap} -p tcp --dport 53 -j REJECT --reject-with tcp-reset"
+                "-A AP_DNS6_BYPASS -i {iface} -p tcp --dport 53 -j REJECT --reject-with tcp-reset"
             ));
         }
         f6.push_rule("-I INPUT 1 -j AP_DNS6_BYPASS");
@@ -845,24 +857,58 @@ fn append_ipv6_disable_filter(
     ctx: &FirewallRuntimeContext,
     batch_v6: &mut RestoreBatch,
 ) {
+    let fake6 = cfg.routing.fake_ip_range6;
     let f6 = batch_v6.table_mut(TableKind::Filter);
     f6.declare_chain("IPV6_DISABLE");
     f6.push_rule("-A IPV6_DISABLE -o lo -j RETURN");
-    f6.push_rule("-A IPV6_DISABLE -m owner --uid-owner 0-9999 -j RETURN");
-    if let Some((uid, _)) = ctx.core_uid_gid {
+    if let Some((uid, gid)) = ctx.core_uid_gid {
         f6.push_rule(format!(
-            "-A IPV6_DISABLE -m owner --uid-owner {uid} -j RETURN"
+            "-A IPV6_DISABLE -m owner --uid-owner {uid} --gid-owner {gid} -j RETURN"
         ));
     }
+    f6.push_rule(format!(
+        "-A IPV6_DISABLE -d {fake6} -p tcp -j REJECT --reject-with tcp-reset"
+    ));
+    f6.push_rule(format!(
+        "-A IPV6_DISABLE -d {fake6} -j REJECT --reject-with icmp6-port-unreachable"
+    ));
+    f6.push_rule("-A IPV6_DISABLE -m owner --uid-owner 0-9999 -j RETURN");
     f6.push_rule("-A IPV6_DISABLE -p tcp -j REJECT --reject-with tcp-reset");
     f6.push_rule("-A IPV6_DISABLE -j REJECT --reject-with icmp6-port-unreachable");
     f6.push_rule("-I OUTPUT 1 -j IPV6_DISABLE");
 
     f6.declare_chain("IPV6_DISABLE_FWD");
     f6.push_rule("-A IPV6_DISABLE_FWD -j REJECT --reject-with icmp6-port-unreachable");
-    for ap in &cfg.hotspot.ap_list {
-        f6.push_rule(format!("-I FORWARD 1 -i {ap} -j IPV6_DISABLE_FWD"));
+    for iface in cfg.hotspot.all_share_ifaces() {
+        f6.push_rule(format!("-I FORWARD 1 -i {iface} -j IPV6_DISABLE_FWD"));
     }
+}
+
+fn append_redirect_fake_udp_reject(
+    cfg: &HelmdConfig,
+    ctx: &FirewallRuntimeContext,
+    batch_v4: &mut RestoreBatch,
+) {
+    let f4 = batch_v4.table_mut(TableKind::Filter);
+    f4.declare_chain("HELM_REDIR_UDP_REJECT");
+    if let Some((uid, gid)) = ctx.core_uid_gid {
+        f4.push_rule(format!(
+            "-A HELM_REDIR_UDP_REJECT -m owner --uid-owner {uid} --gid-owner {gid} -j RETURN"
+        ));
+    }
+    f4.push_rule(format!(
+        "-A HELM_REDIR_UDP_REJECT -d {} -p udp ! --dport 53 -j REJECT --reject-with icmp-port-unreachable",
+        cfg.routing.fake_ip_range_v4
+    ));
+    f4.push_rule("-I OUTPUT 1 -j HELM_REDIR_UDP_REJECT");
+
+    // FORWARD 链严禁引用含 -m owner 的自定义链（内核 xt_owner 仅允许 OUTPUT/POSTROUTING），拆分独立链承接热点转发
+    f4.declare_chain("HELM_REDIR_UDP_REJECT_FWD");
+    f4.push_rule(format!(
+        "-A HELM_REDIR_UDP_REJECT_FWD -d {} -p udp ! --dport 53 -j REJECT --reject-with icmp-port-unreachable",
+        cfg.routing.fake_ip_range_v4
+    ));
+    f4.push_rule("-I FORWARD 1 -j HELM_REDIR_UDP_REJECT_FWD");
 }
 
 fn append_helm_block(uids: &[u32], batch: &mut RestoreBatch, family: IpFamily) {
@@ -1081,5 +1127,215 @@ mod tests {
                 "RETURN",
             ]
         );
+    }
+
+    #[test]
+    fn pure_redirect_enables_ipv6_disable_and_fake_udp_reject_even_when_ipv6_true() {
+        let mut cfg = HelmdConfig::default();
+        cfg.routing.ipv6 = true;
+        let plan = build_rule_plan(&cfg, EffectiveMethod::Redirect, &sample_ctx());
+        let v4 = plan.v4.render();
+        let v6 = plan.v6.render();
+
+        assert!(v6.contains(":IPV6_DISABLE - [0:0]"));
+        assert!(v6.contains("-I OUTPUT 1 -j IPV6_DISABLE"));
+        let core_pos = v6
+            .find("-A IPV6_DISABLE -m owner --uid-owner 0 --gid-owner 3005 -j RETURN")
+            .expect("IPV6_DISABLE 应精确豁免核心 uid+gid");
+        let fake6_tcp_pos = v6
+            .find("-A IPV6_DISABLE -d fdfe:dcba:9876::/64 -p tcp -j REJECT --reject-with tcp-reset")
+            .expect("IPV6_DISABLE 应拦截 Fake-IPv6 TCP");
+        let fake6_any_pos = v6
+            .find("-A IPV6_DISABLE -d fdfe:dcba:9876::/64 -j REJECT --reject-with icmp6-port-unreachable")
+            .expect("IPV6_DISABLE 应拦截 Fake-IPv6 非 TCP");
+        let sys_uid_pos = v6
+            .find("-A IPV6_DISABLE -m owner --uid-owner 0-9999 -j RETURN")
+            .expect("IPV6_DISABLE 应保留 0-9999 系统放行");
+        assert!(
+            core_pos < fake6_tcp_pos
+                && fake6_tcp_pos < fake6_any_pos
+                && fake6_any_pos < sys_uid_pos,
+            "IPV6_DISABLE 顺序必须满足：核心豁免 < Fake-IPv6 REJECT < 0-9999 系统放行"
+        );
+
+        assert!(v4.contains(":HELM_REDIR_UDP_REJECT - [0:0]"));
+        assert!(v4.contains(":HELM_REDIR_UDP_REJECT_FWD - [0:0]"));
+        assert!(v4.contains(
+            "-A HELM_REDIR_UDP_REJECT -d 198.18.0.0/16 -p udp ! --dport 53 -j REJECT --reject-with icmp-port-unreachable"
+        ));
+        assert!(v4.contains(
+            "-A HELM_REDIR_UDP_REJECT_FWD -d 198.18.0.0/16 -p udp ! --dport 53 -j REJECT --reject-with icmp-port-unreachable"
+        ));
+        assert!(v4.contains("-I OUTPUT 1 -j HELM_REDIR_UDP_REJECT"));
+        assert!(v4.contains("-I FORWARD 1 -j HELM_REDIR_UDP_REJECT_FWD"));
+        assert!(
+            !v4.contains("-I FORWARD 1 -j HELM_REDIR_UDP_REJECT\n"),
+            "FORWARD 不得挂载含 -m owner 的 HELM_REDIR_UDP_REJECT"
+        );
+        assert!(
+            !v4.lines()
+                .any(|l| l.starts_with("-A HELM_REDIR_UDP_REJECT_FWD ") && l.contains("-m owner")),
+            "HELM_REDIR_UDP_REJECT_FWD 不得包含 -m owner"
+        );
+        assert!(v4.contains("-A BOX_LOCAL -p udp --dport 53 -j RETURN"));
+        assert!(v4.contains("-A BOX_LOCAL -p tcp --dport 53 -j RETURN"));
+
+        // MIXED 模式由 TUN 承接 UDP/IPv6，不应挂载 HELM_REDIR_UDP_REJECT 或强制禁用 IPv6
+        let mixed = build_rule_plan(&cfg, EffectiveMethod::Mixed, &sample_ctx());
+        let mv4 = mixed.v4.render();
+        let mv6 = mixed.v6.render();
+        assert!(!mv4.contains("HELM_REDIR_UDP_REJECT"));
+        assert!(!mv6.contains("IPV6_DISABLE"));
+    }
+
+    #[test]
+    fn no_forward_input_or_prerouting_chain_uses_xt_owner() {
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+        fn assert_batch_hook_safe(label: &str, batch: &RestoreBatch) {
+            for (table_kind, plan) in &batch.tables {
+                let mut chain_rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for rule in &plan.rules {
+                    let tokens: Vec<&str> = rule.split_whitespace().collect();
+                    if tokens.len() < 2 {
+                        continue;
+                    }
+                    let chain = match tokens[0] {
+                        "-A" | "-I" => tokens[1].to_string(),
+                        _ => continue,
+                    };
+                    chain_rules.entry(chain).or_default().push(rule.clone());
+                }
+
+                let mut visited = BTreeSet::new();
+                let mut queue = VecDeque::new();
+                for hook in ["PREROUTING", "INPUT", "FORWARD"] {
+                    if chain_rules.contains_key(hook) {
+                        visited.insert(hook.to_string());
+                        queue.push_back(hook.to_string());
+                    }
+                }
+
+                while let Some(chain) = queue.pop_front() {
+                    if let Some(rules) = chain_rules.get(&chain) {
+                        for rule in rules {
+                            assert!(
+                                !rule.contains("-m owner"),
+                                "[{label}][{:?}] 非 OUTPUT/POSTROUTING 可达链 `{chain}` 不得包含 -m owner：{rule}",
+                                table_kind
+                            );
+                            let tokens: Vec<&str> = rule.split_whitespace().collect();
+                            for win in tokens.windows(2) {
+                                if win[0] == "-j" {
+                                    let target = win[1];
+                                    if chain_rules.contains_key(target)
+                                        && visited.insert(target.to_string())
+                                    {
+                                        queue.push_back(target.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let ctx = sample_ctx();
+        for ipv6 in [false, true] {
+            for enable_ap_proxy in [false, true] {
+                for mode in [ProxyMode::Blacklist, ProxyMode::Whitelist, ProxyMode::Core] {
+                    for method in [
+                        EffectiveMethod::Tproxy,
+                        EffectiveMethod::Redirect,
+                        EffectiveMethod::RedirectFallback,
+                        EffectiveMethod::Mixed,
+                    ] {
+                        let mut cfg = HelmdConfig::default();
+                        cfg.routing.ipv6 = ipv6;
+                        cfg.hotspot.enable_ap_proxy = enable_ap_proxy;
+                        cfg.proxy.mode = mode;
+                        let plan = build_rule_plan(&cfg, method, &ctx);
+                        let label = format!(
+                            "ipv6={ipv6},ap={enable_ap_proxy},mode={mode:?},method={method:?}"
+                        );
+                        assert_batch_hook_safe(&format!("{label},v4"), &plan.v4);
+                        assert_batch_hook_safe(&format!("{label},v6"), &plan.v6);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn splits_wifi_usb_and_bluetooth_share_rules_independently() {
+        // 场景 1：仅开 USB 共享代理，关闭 Wi-Fi 热点与蓝牙共享
+        let mut cfg = HelmdConfig::default();
+        cfg.hotspot.enable_ap_proxy = false;
+        cfg.hotspot.enable_usb_proxy = true;
+        cfg.hotspot.enable_bt_proxy = false;
+        let plan = build_rule_plan(&cfg, EffectiveMethod::Tproxy, &sample_ctx());
+        let v4 = plan.v4.render();
+        let v6 = plan.v6.render();
+
+        // USB 网口进入 TPROXY，且不应出现在直连旁路链
+        assert!(v4.contains("-A BOX_EXTERNAL -p tcp -i rndis+ -j TPROXY"));
+        assert!(v4.contains("-A BOX_EXTERNAL -p tcp -i usb+ -j TPROXY"));
+        assert!(!v4.contains("-A CLASH_DNS_EXTERNAL -i rndis+ -j RETURN"));
+        assert!(!v4.contains("-A AP_DNS_BYPASS -i rndis+ "));
+
+        // Wi-Fi 热点与蓝牙网口不进入 TPROXY，进入 DNS 直连旁路
+        assert!(!v4.contains("-A BOX_EXTERNAL -p tcp -i wlan+ -j TPROXY"));
+        assert!(!v4.contains("-A BOX_EXTERNAL -p tcp -i bt-pan+ -j TPROXY"));
+        assert!(v4.contains("-A CLASH_DNS_EXTERNAL -i wlan+ -j RETURN"));
+        assert!(v4.contains("-A CLASH_DNS_EXTERNAL -i bt-pan+ -j RETURN"));
+        assert!(v4.contains("-A AP_DNS_BYPASS -i wlan+ "));
+        assert!(v4.contains("-A AP_DNS_BYPASS -i bt-pan+ "));
+        assert!(v6.contains("-A AP_DNS6_BYPASS -i bt-pan+ "));
+
+        // 场景 2：仅开蓝牙共享代理（bt-pan+ / bnep+），关闭热点与 USB
+        cfg.hotspot.enable_usb_proxy = false;
+        cfg.hotspot.enable_bt_proxy = true;
+        let bt_plan = build_rule_plan(&cfg, EffectiveMethod::Tproxy, &sample_ctx());
+        let bt_v4 = bt_plan.v4.render();
+        let bt_v6 = bt_plan.v6.render();
+        assert!(bt_v4.contains("-A BOX_EXTERNAL -p tcp -i bt-pan+ -j TPROXY"));
+        assert!(bt_v4.contains("-A BOX_EXTERNAL -p udp -i bnep+ -j TPROXY"));
+        assert!(bt_v6.contains("-A BOX_EXTERNAL -p tcp -i bt-pan+ -j TPROXY"));
+        assert!(!bt_v4.contains("-A BOX_EXTERNAL -p tcp -i rndis+ -j TPROXY"));
+        assert!(bt_v4.contains("-A CLASH_DNS_EXTERNAL -i rndis+ -j RETURN"));
+        assert!(!bt_v4.contains("-A CLASH_DNS_EXTERNAL -i bt-pan+ -j RETURN"));
+
+        // 场景 3：三开关全关且处于 Core/TUN 模式 -> 启用 TUN 旁路而非转发
+        cfg.hotspot.enable_ap_proxy = false;
+        cfg.hotspot.enable_usb_proxy = false;
+        cfg.hotspot.enable_bt_proxy = false;
+        cfg.proxy.mode = ProxyMode::Core;
+        let tun_bypass_plan = build_rule_plan(&cfg, EffectiveMethod::Tproxy, &sample_ctx());
+        assert!(tun_bypass_plan.needs_tun_bypass_rules);
+        assert!(!tun_bypass_plan.needs_tun_forward_rules);
+    }
+
+    #[test]
+    fn ipv6_dns_external_targets_dns_port_for_meow_and_tproxy_port_for_mihomo() {
+        let mut mihomo_cfg = HelmdConfig::default();
+        mihomo_cfg.core.engine = CoreEngine::Mihomo;
+        let mihomo_v6 = build_rule_plan(&mihomo_cfg, EffectiveMethod::Tproxy, &sample_ctx())
+            .v6
+            .render();
+        assert!(mihomo_v6.contains(&format!(
+            "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+            mihomo_cfg.ports.tproxy_port
+        )));
+
+        let mut meow_cfg = HelmdConfig::default();
+        meow_cfg.core.engine = CoreEngine::Meow;
+        let meow_v6 = build_rule_plan(&meow_cfg, EffectiveMethod::Tproxy, &sample_ctx())
+            .v6
+            .render();
+        assert!(meow_v6.contains(&format!(
+            "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+            meow_cfg.ports.clash_dns_port
+        )));
     }
 }

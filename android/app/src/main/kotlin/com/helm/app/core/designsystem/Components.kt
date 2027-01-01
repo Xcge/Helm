@@ -11,10 +11,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,8 +33,10 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -43,12 +47,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -68,6 +79,127 @@ import dev.chrisbanes.haze.hazeEffect
 val HyperCardShape = RoundedCornerShape(22.dp)
 val HyperInnerShape = RoundedCornerShape(14.dp)
 val HyperPillShape = RoundedCornerShape(999.dp)
+
+/** 澎湃风紧凑圆角填充式搜索框（浅底弱边、左侧矢量放大镜、聚焦轻蓝高亮、右侧清空按钮）。 */
+@Composable
+fun HyperSearchBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    val reduced = LocalMotionReduced.current
+    val isDark = LocalHelmDarkTheme.current
+    var focused by remember { mutableStateOf(false) }
+
+    val containerBg = if (isDark) {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val targetBorder = if (focused) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+    }
+    val borderColor by animateColorAsState(
+        targetValue = targetBorder,
+        animationSpec = HyperMotionTokens.colorFast(reduced),
+        label = "search_bar_border",
+    )
+    val iconColor by animateColorAsState(
+        targetValue = if (focused) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+        },
+        animationSpec = HyperMotionTokens.colorFast(reduced),
+        label = "search_bar_icon",
+    )
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(42.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = containerBg,
+        border = BorderStroke(1.dp, borderColor),
+        shadowElevation = 0.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            Canvas(modifier = Modifier.size(15.dp)) {
+                val strokePx = 1.7.dp.toPx()
+                val radius = size.minDimension * 0.34f
+                val center = Offset(size.width * 0.42f, size.height * 0.42f)
+                drawCircle(
+                    color = iconColor,
+                    radius = radius,
+                    center = center,
+                    style = Stroke(width = strokePx),
+                )
+                drawLine(
+                    color = iconColor,
+                    start = Offset(center.x + radius * 0.72f, center.y + radius * 0.72f),
+                    end = Offset(size.width * 0.90f, size.height * 0.90f),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round,
+                )
+            }
+
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        fontSize = 13.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 13.5.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { focused = it.isFocused },
+                )
+            }
+
+            if (value.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                        .clickable { onValueChange("") },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "✕",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
 
 /** 澎湃 OS 4 原生极简圆角卡片。 */
 @Composable
@@ -142,6 +274,8 @@ fun <T> HyperSegmentedControl(
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    disabledValues: Set<T> = emptySet(),
+    onDisabledClick: ((T) -> Unit)? = null,
 ) {
     if (options.isEmpty()) return
     val reduced = LocalMotionReduced.current
@@ -175,33 +309,41 @@ fun <T> HyperSegmentedControl(
         Row(modifier = Modifier.fillMaxSize()) {
             for ((value, label) in options) {
                 val isSelected = value == selected
+                val isOptionDisabled = value in disabledValues
                 val textColor by animateColorAsState(
-                    targetValue = if (isSelected) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    targetValue = when {
+                        isOptionDisabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.36f)
+                        isSelected -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     animationSpec = HyperMotionTokens.colorFast(reduced),
                     label = "seg_text_$label",
                 )
                 val interactionSource = remember { MutableInteractionSource() }
+                val clickableEnabled = enabled && (!isOptionDisabled || onDisabledClick != null)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(10.dp))
                         .clickable(
-                            enabled = enabled,
+                            enabled = clickableEnabled,
                             interactionSource = interactionSource,
                             indication = null,
-                        ) { onSelect(value) },
+                        ) {
+                            if (isOptionDisabled) {
+                                onDisabledClick?.invoke(value)
+                            } else {
+                                onSelect(value)
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                        color = if (enabled) textColor else textColor.copy(alpha = 0.55f),
+                        fontWeight = if (isSelected && !isOptionDisabled) FontWeight.Bold else FontWeight.SemiBold,
+                        color = if (enabled || isOptionDisabled) textColor else textColor.copy(alpha = 0.55f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -590,71 +732,163 @@ fun HyperDialog(
     }
 }
 
-/** 澎湃 OS 4 风格二次确认弹窗（居中标题正文 + 底部左右等宽全圆角胶囊大按钮）。 */
+/** 方案 D 居中确认弹窗确认按钮语义色。 */
+enum class ConfirmTone {
+    PRIMARY,
+    DANGER,
+    DIRECT,
+}
+
+/**
+ * 方案 D（极简紧凑线框居中卡）全局二次确认弹窗：
+ * 正居中实底圆角卡 + 1dp 细边框 + 1dp 横竖细分隔线 + 底部等宽无底色文字双按钮。
+ */
 @Composable
 fun HyperConfirmDialog(
     title: String,
     message: String,
     confirmText: String,
     isDanger: Boolean = false,
+    confirmTone: ConfirmTone = if (isDanger) ConfirmTone.DANGER else ConfirmTone.PRIMARY,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val isDark = LocalHelmDarkTheme.current
+    val reduced = LocalMotionReduced.current
     val haptic = LocalHapticFeedback.current
-    val confirmBg = if (isDanger) HyperOsTokens.Danger else MaterialTheme.colorScheme.primary
 
-    HyperDialog(
-        title = title,
-        titleColor = if (isDanger) HyperOsTokens.Danger else MaterialTheme.colorScheme.onSurface,
-        onDismiss = onDismiss,
+    val cardBg = if (isDark) Color(0xFF191D25) else Color(0xFFFCFCFD)
+    val cardBorder = if (isDark) Color.White.copy(alpha = 0.14f) else Color(0xFF0F172A).copy(alpha = 0.12f)
+    val dividerColor = if (isDark) Color.White.copy(alpha = 0.10f) else Color(0xFF0F172A).copy(alpha = 0.09f)
+    val confirmColor = when (confirmTone) {
+        ConfirmTone.PRIMARY -> MaterialTheme.colorScheme.primary
+        ConfirmTone.DANGER -> MaterialTheme.colorScheme.error
+        ConfirmTone.DIRECT -> if (isDark) Color(0xFF4ADE80) else HyperOsTokens.Success
+    }
+
+    val enterProgress = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(Unit) {
+        if (!reduced) {
+            enterProgress.animateTo(1f, HyperMotionTokens.floatFast(false))
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
-        Text(
-            text = message,
-            fontSize = 14.sp,
-            lineHeight = 21.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(modifier = Modifier.height(22.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        val backdropInteraction = remember { MutableInteractionSource() }
+        val cardInteraction = remember { MutableInteractionSource() }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = backdropInteraction,
+                    indication = null,
+                    onClick = onDismiss,
+                )
+                .padding(horizontal = 40.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
+            val p = enterProgress.value
+            Surface(
                 modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .clickable(onClick = onDismiss),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .widthIn(max = 296.dp)
+                    .graphicsLayer {
+                        alpha = p.coerceIn(0f, 1f)
+                        val scale = 0.94f + 0.06f * p
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                    .clickable(
+                        interactionSource = cardInteraction,
+                        indication = null,
+                        onClick = {},
+                    ),
+                shape = RoundedCornerShape(18.dp),
+                color = cardBg,
+                border = BorderStroke(1.dp, cardBorder),
+                shadowElevation = 14.dp,
             ) {
-                Text(
-                    text = "取消",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(48.dp)
-                    .clip(CircleShape)
-                    .background(confirmBg)
-                    .clickable {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onConfirm()
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = confirmText,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 15.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = title,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = message,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clickable(onClick = onDismiss),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "取消",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .background(dividerColor),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onConfirm()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = confirmText,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = confirmColor,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

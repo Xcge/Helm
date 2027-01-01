@@ -194,4 +194,4 @@ cd android && gradle testDebugUnitTest lintDebug
 
 - 本项目仅供网络技术学习、研究与个人合规环境测试使用，请严格遵守所在地区法律法规及服务条款，相关风险由使用者自行承担。
 - 刷入 Root 模块或修改系统网络规则前，请务必备份重要数据。
-- 基于 **GNU General Public License v3.0 ([LICENSE](./LICENSE))** 开源发布，致谢上游 [GitMetaio/Surfing](https://github.com/GitMetaio/Surfing)、[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) 与 [meow-rs](https://github.com/Xcge/Helm) 生态。
+- 基于 **GNU General Public License v3.0 ([LICENSE](./LICENSE))** 开源发布，致谢上游 [GitMetaio/Surfing](https://github.com/GitMetaio/Surfing)、[MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) 与 [meow-rs](https://github.com/meow-rs/meow-rs) 生态。

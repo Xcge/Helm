@@ -82,6 +82,8 @@ else
     [ -f "${HOSTS_FILE}" ] || cp -f "${MODPATH}/helm/clash/etc/hosts" "${HOSTS_FILE}" 2>/dev/null || true
     [ -f "${CLASH_DIR}/etc/dynamic_direct.list" ] || cp -f "${MODPATH}/helm/clash/etc/dynamic_direct.list" "${CLASH_DIR}/etc/dynamic_direct.list" 2>/dev/null || true
     [ -f "${CLASH_DIR}/etc/dynamic_proxy.list" ] || cp -f "${MODPATH}/helm/clash/etc/dynamic_proxy.list" "${CLASH_DIR}/etc/dynamic_proxy.list" 2>/dev/null || true
+    [ -f "${CLASH_DIR}/etc/permanent_direct.list" ] || cp -f "${MODPATH}/helm/clash/etc/permanent_direct.list" "${CLASH_DIR}/etc/permanent_direct.list" 2>/dev/null || true
+    [ -f "${CLASH_DIR}/etc/permanent_proxy.list" ] || cp -f "${MODPATH}/helm/clash/etc/permanent_proxy.list" "${CLASH_DIR}/etc/permanent_proxy.list" 2>/dev/null || true
     cp -f "${MODPATH}/helm/clash/config.yaml" "${MODPATH}/default_config.yaml"
     rm -rf "${MODPATH}/helm"
     ui_print "  -> 已无损保留现有 helmd.toml / config.yaml / 规则与订阅"
@@ -135,6 +137,8 @@ set_perm_recursive "${HELM_PATH}" 0 3005 0755 0644
 [ -f "${CONFIG_YAML}" ] && set_perm "${CONFIG_YAML}" 0 3005 0640
 [ -f "${CLASH_DIR}/etc/dynamic_direct.list" ] && set_perm "${CLASH_DIR}/etc/dynamic_direct.list" 0 3005 0640
 [ -f "${CLASH_DIR}/etc/dynamic_proxy.list" ] && set_perm "${CLASH_DIR}/etc/dynamic_proxy.list" 0 3005 0640
+[ -f "${CLASH_DIR}/etc/permanent_direct.list" ] && set_perm "${CLASH_DIR}/etc/permanent_direct.list" 0 3005 0640
+[ -f "${CLASH_DIR}/etc/permanent_proxy.list" ] && set_perm "${CLASH_DIR}/etc/permanent_proxy.list" 0 3005 0640
 [ -d "${HELM_PATH}/run" ] && set_perm_recursive "${HELM_PATH}/run" 0 3005 0750 0640
 [ -d "${CLASH_DIR}/proxies" ] && set_perm_recursive "${CLASH_DIR}/proxies" 0 3005 0750 0640
 set_perm_recursive "${BIN_PATH}" 0 0 0755 0755

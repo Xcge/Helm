@@ -313,9 +313,11 @@ private fun HelmMainShell(
                             onSwitchConnectionRule = rulesVm::switchConnectionRule,
                             onCloseConnection = rulesVm::closeConnection,
                             onCloseAllConnections = rulesVm::closeAllConnections,
+                            onSetHotspotDeviceAlias = rulesVm::setHotspotDeviceAlias,
                             onOpenAuditSheet = rulesVm::openAuditSheet,
                             onDismissAuditSheet = rulesVm::dismissAuditSheet,
                             onUndoDynamicRule = rulesVm::undoDynamicRule,
+                            onPromoteDynamicRule = rulesVm::promoteDynamicRule,
                             onRequestResetDynamicRules = rulesVm::requestResetDynamicRules,
                             onDismissResetDynamicRules = rulesVm::dismissResetDynamicRules,
                             onConfirmResetDynamicRules = rulesVm::confirmResetDynamicRules,
@@ -334,9 +336,15 @@ private fun HelmMainShell(
                     MainTab.DIAG -> {
                         val diagState by diagVm.uiState.collectAsStateWithLifecycle()
                         val configState by configVm.uiState.collectAsStateWithLifecycle()
+                        val overviewState by overviewVm.uiState.collectAsStateWithLifecycle()
+                        val rulesState by rulesVm.uiState.collectAsStateWithLifecycle()
                         DiagnosticsScreen(
                             state = diagState,
                             configState = configState,
+                            runtimeStatus = diagState.runtimeStatus ?: overviewState.status,
+                            ruleProviderCount = rulesState.ruleProviders.size.takeIf {
+                                rulesState.ruleProvidersLoaded || it > 0
+                            },
                             onFirewallRepair = diagVm::runFirewallRepair,
                             onSelectLogTab = diagVm::selectLogTab,
                             onRefreshLogs = diagVm::refreshLogs,
@@ -344,9 +352,6 @@ private fun HelmMainShell(
                             onFlushFakeIp = diagVm::flushFakeIpCache,
                             onDnsDomainChange = diagVm::updateDnsDomain,
                             onDnsQuery = diagVm::runDnsQuery,
-                            onRequestEmergencyClean = diagVm::requestEmergencyClean,
-                            onDismissEmergencyDialog = diagVm::dismissEmergencyDialog,
-                            onConfirmEmergencyClean = diagVm::confirmEmergencyClean,
                             onOpenSubSettings = { diagSubPage = DiagSubPage.SUBSCRIPTION_SETTINGS },
                             onOpenSecurityAuth = { diagSubPage = DiagSubPage.SECURITY_AUTH },
                             onOpenSourceEditor = configVm::openFullEditor,
@@ -379,7 +384,9 @@ private fun HelmMainShell(
                     MainTab.OVERVIEW -> overviewVm.refresh()
                     MainTab.NODES -> nodesVm.refresh()
                     MainTab.DIAG -> {
+                        diagVm.refreshRuntimeStatus()
                         diagVm.refreshCoreEnginesIfSupported()
+                        rulesVm.ensureRuleProvidersLoaded()
                         configVm.refreshIpcWhitelist()
                     }
                     else -> Unit

@@ -535,6 +535,22 @@ data class DynamicRuleResetResult(
 )
 
 @Serializable
+data class DynamicRulePromoteParams(
+    @SerialName("record_id") val recordId: String,
+    @SerialName("close_matching_conns") val closeMatchingConns: Boolean = true,
+)
+
+@Serializable
+data class DynamicRulePromoteResult(
+    @SerialName("promoted_id") val promotedId: String,
+    @SerialName("rule_line") val ruleLine: String,
+    val action: DynamicRuleAction,
+    @SerialName("target_file") val targetFile: String,
+    val reloaded: Boolean = false,
+    @SerialName("closed_conns") val closedConns: Int = 0,
+)
+
+@Serializable
 data class SubscribeEventsParams(
     val topics: List<String> = emptyList(),
     @SerialName("log_channels") val logChannels: List<LogChannel> = emptyList(),
@@ -590,4 +606,12 @@ sealed interface DaemonEventPayload {
 fun formatCoreEngineLabel(engine: String?): String = when (engine?.trim()?.lowercase()) {
     "meow", "meow-rs" -> "meow-rs"
     else -> "mihomo"
+}
+
+/** 将运行时长（秒）格式化为简洁中文文本（供总览与诊断页共用）。 */
+fun formatUptime(secs: Long): String {
+    if (secs < 60) return "${secs}秒"
+    val mins = (secs / 60) % 60
+    val hours = secs / 3600
+    return if (hours > 0) "${hours}小时 ${mins}分" else "${mins}分钟"
 }

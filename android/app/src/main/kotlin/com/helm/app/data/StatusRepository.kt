@@ -10,6 +10,7 @@ import com.helm.app.core.proto.DaemonEvent
 import com.helm.app.core.proto.FirewallPhase
 import com.helm.app.core.proto.StatusSnapshot
 import com.helm.app.core.proto.WifiStatusResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -93,9 +94,11 @@ class StatusRepository(
     /**
      * 切换透明代理方式（`TPROXY` / `REDIRECT` / `MIXED` / `TUN`）：
      * 走完整 `config.tx_apply` 事务（带 `expected_sha256` 乐观锁与校验），
-     * 若防火墙当前处于 `READY` 状态则同步 `firewall.renew` 立即生效。
+     * 若防火墙当前处于 `READY` 或核心运行中则同步 `firewall.renew` 立即生效；
+     * 若 `firewall.renew` 失败则原子回滚 `helmd.toml` 并恢复原防火墙规则，避免状态分裂。
      */
     suspend fun setProxyMethod(option: ProxyMethodOption): StatusSnapshot {
+        val statusBefore = runSuspendCatching { rpcClient.getStatus() }.getOrNull()
         val current = rpcClient.getConfig(ConfigTarget.HELMD)
         val currentMode = HelmdTomlPatcher.readValue(current.content, "proxy", "mode") ?: "blacklist"
 
@@ -113,7 +116,7 @@ class StatusRepository(
             }
         }
         val nextToml = HelmdTomlPatcher.patchValues(current.content, updates)
-        rpcClient.applyConfigTx(
+        val txRes = rpcClient.applyConfigTx(
             ConfigTxApplyParams(
                 target = ConfigTarget.HELMD,
                 content = nextToml,
@@ -122,8 +125,24 @@ class StatusRepository(
             ),
         )
         val snapshot = rpcClient.getStatus()
-        if (snapshot.firewallPhase == FirewallPhase.READY || snapshot.coreState == CoreState.RUNNING) {
-            rpcClient.firewallAction("renew")
+        val shouldRenew = snapshot.firewallPhase == FirewallPhase.READY ||
+            snapshot.coreState == CoreState.RUNNING ||
+            statusBefore?.firewallPhase == FirewallPhase.READY
+        if (shouldRenew) {
+            try {
+                rpcClient.firewallAction("renew")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Throwable) {
+                runSuspendCatching { rpcClient.rollbackConfig(ConfigTarget.HELMD, txRes.snapshotId) }
+                if (statusBefore?.firewallPhase == FirewallPhase.READY ||
+                    statusBefore?.coreState == CoreState.RUNNING
+                ) {
+                    runSuspendCatching { rpcClient.firewallAction("renew") }
+                }
+                val detail = err.message?.takeIf { it.isNotBlank() } ?: "未知错误"
+                throw IllegalStateException("切换 ${option.label} 失败（已自动回滚）：$detail", err)
+            }
         }
         return rpcClient.getStatus()
     }

@@ -47,6 +47,14 @@ pub fn translate_clash_yaml_for_meow(yaml: &str, opts: TranslateOptions) -> Tran
     let has_global_fp = raw_lines
         .iter()
         .any(|l| parse_top_level_key(l).is_some_and(|(k, _)| k == "global-client-fingerprint"));
+    let has_bind_address = raw_lines
+        .iter()
+        .any(|l| parse_top_level_key(l).is_some_and(|(k, _)| k == "bind-address"));
+    let allow_lan_true = raw_lines.iter().any(|l| {
+        parse_top_level_key(l).is_some_and(|(k, v)| {
+            k == "allow-lan" && strip_inline_comment_and_quotes(v).eq_ignore_ascii_case("true")
+        })
+    });
     let already_has_helm_tproxy = raw_lines
         .iter()
         .any(|l| l.trim() == format!("- name: {TPROXY_LISTENER_NAME}"));
@@ -116,8 +124,13 @@ pub fn translate_clash_yaml_for_meow(yaml: &str, opts: TranslateOptions) -> Tran
             }
         }
 
-        // 在 `dns:` 节内将加密 DNS（https/tls/quic）的 mihomo `#proxy&h3=...` 转译为 meow-rs `?proxy=...&h3=...`
+        // 在 `dns:` 节内将加密 DNS（https/tls/quic）的 mihomo `#proxy&h3=...` 转译为 meow-rs `?proxy=...&h3=...`，
+        // 并将旧版 IPv4-only `listen: 0.0.0.0:<port>` 自动升级为双栈 `listen: "[::]:<port>"`，保证 IPv6 TPROXY DNS 可达
         if current_top_section.as_deref() == Some("dns") && !is_blank_or_comment {
+            if let Some(rewritten) = translate_dns_listen_line(line) {
+                pass1.push(rewritten);
+                continue;
+            }
             if let Some(rewritten) = translate_dns_nameserver_line(line) {
                 translated_dns_urls += 1;
                 pass1.push(rewritten);
@@ -144,6 +157,20 @@ pub fn translate_clash_yaml_for_meow(yaml: &str, opts: TranslateOptions) -> Tran
             pass1.push(insert_line);
         }
         injected_global_fingerprint = Some(fp_value);
+    }
+
+    // 3.5 若 `allow-lan: true` 且未显式声明 `bind-address`，补齐 `bind-address: "*"`
+    // 防止 meow-rs 默认把 `redir-port` / `mixed-port` 仅绑在 `127.0.0.1` 导致热点 PREROUTING 失败
+    if allow_lan_true && !has_bind_address {
+        let insert_line = "bind-address: \"*\"".to_string();
+        if let Some(pos) = pass1
+            .iter()
+            .position(|l| parse_top_level_key(l).is_some_and(|(k, _)| k == "allow-lan"))
+        {
+            pass1.insert(pos + 1, insert_line);
+        } else {
+            pass1.push(insert_line);
+        }
     }
 
     // 4. 若展开了 `tproxy-port` 且尚未注入 `helm-tproxy`，插入到 `listeners:` 节
@@ -192,6 +219,43 @@ pub fn translate_clash_yaml_for_meow(yaml: &str, opts: TranslateOptions) -> Tran
         stripped_override_fingerprints,
         translated_dns_urls,
         stripped_reject_proxies,
+    }
+}
+
+fn translate_dns_listen_line(line: &str) -> Option<String> {
+    let indent = leading_spaces(line);
+    if indent == 0 {
+        return None;
+    }
+    let trimmed = &line[indent..];
+    let (key, raw_rest) = trimmed.split_once(':')?;
+    if key.trim() != "listen" {
+        return None;
+    }
+    let (raw_val, comment_suffix) = split_unquoted_yaml_comment(raw_rest);
+    let cleaned = raw_val.trim();
+    let unquoted = cleaned
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            cleaned
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(cleaned);
+    let port_str = unquoted.strip_prefix("0.0.0.0:")?;
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let spaces = &line[..indent];
+    let trailing_comment = comment_suffix.trim_start();
+    if trailing_comment.is_empty() {
+        Some(format!("{spaces}listen: \"[::]:{port}\""))
+    } else {
+        Some(format!(
+            "{spaces}listen: \"[::]:{port}\" {trailing_comment}"
+        ))
     }
 }
 
@@ -786,5 +850,49 @@ rules:
         assert!(out.yaml.contains("- REJECT-DROP\n"));
         assert!(out.yaml.contains("DOMAIN,ads.example.com,REJECT"));
         assert!(out.yaml.contains("🌐 本机·本地直连"));
+    }
+
+    #[test]
+    fn injects_wildcard_bind_address_when_allow_lan_true_and_missing() {
+        let yaml = "\
+redir-port: 7891
+allow-lan: true
+mode: Rule
+";
+        let out = translate_clash_yaml_for_meow(yaml, TranslateOptions::default());
+        assert!(out.yaml.contains("allow-lan: true\nbind-address: \"*\"\n"));
+        // 幂等性验证
+        let second = translate_clash_yaml_for_meow(&out.yaml, TranslateOptions::default());
+        assert_eq!(second.yaml, out.yaml);
+
+        // 已有 bind-address 或 allow-lan: false 时不注入
+        let explicit = "allow-lan: true\nbind-address: 127.0.0.1\n";
+        let out2 = translate_clash_yaml_for_meow(explicit, TranslateOptions::default());
+        assert_eq!(out2.yaml.matches("bind-address:").count(), 1);
+        assert!(out2.yaml.contains("bind-address: 127.0.0.1"));
+
+        let lan_off = "allow-lan: false\nmode: Rule\n";
+        let out3 = translate_clash_yaml_for_meow(lan_off, TranslateOptions::default());
+        assert!(!out3.yaml.contains("bind-address:"));
+    }
+
+    #[test]
+    fn upgrades_legacy_ipv4_wildcard_dns_listen_to_dual_stack() {
+        let yaml = "\
+dns:
+  enable: true
+  listen: 0.0.0.0:1053 # legacy
+  ipv6: true
+";
+        let out = translate_clash_yaml_for_meow(yaml, TranslateOptions::default());
+        assert!(out.yaml.contains("  listen: \"[::]:1053\" # legacy\n"));
+        // 幂等性验证
+        let second = translate_clash_yaml_for_meow(&out.yaml, TranslateOptions::default());
+        assert_eq!(second.yaml, out.yaml);
+
+        // 非通配地址保持原样
+        let loopback = "dns:\n  listen: 127.0.0.1:1053\n";
+        let out_loopback = translate_clash_yaml_for_meow(loopback, TranslateOptions::default());
+        assert!(out_loopback.yaml.contains("  listen: 127.0.0.1:1053\n"));
     }
 }

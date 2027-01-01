@@ -50,6 +50,7 @@ import com.helm.app.core.designsystem.HyperSegmentedControl
 import com.helm.app.core.designsystem.HyperSwitchRow
 import com.helm.app.core.designsystem.LocalMotionReduced
 import com.helm.app.core.designsystem.OfflineFallbackBanner
+import com.helm.app.core.proto.formatUptime
 import com.helm.app.data.ConnectivityProbeItem
 import com.helm.app.data.ProxyMethodOption
 import java.util.Locale
@@ -188,6 +189,12 @@ fun OverviewScreen(
         }
 
         // 3. 代理方式
+        val isMeowCore = state.status?.coreEngine.equals("meow", ignoreCase = true)
+        val disabledMethods = if (isMeowCore) {
+            setOf(ProxyMethodOption.MIXED, ProxyMethodOption.TUN)
+        } else {
+            emptySet()
+        }
         HyperSectionHeader(title = "代理方式")
         HyperCard(contentPaddingDp = 12) {
             HyperSegmentedControl(
@@ -195,6 +202,8 @@ fun OverviewScreen(
                 selected = state.activeMethod,
                 onSelect = onSelectMethod,
                 enabled = !busy && state.status != null,
+                disabledValues = disabledMethods,
+                onDisabledClick = { onSelectMethod(it) },
             )
         }
 
@@ -583,11 +592,4 @@ private fun ConnectivityProbesRow(
             }
         }
     }
-}
-
-private fun formatUptime(secs: Long): String {
-    if (secs < 60) return "${secs}秒"
-    val mins = (secs / 60) % 60
-    val hours = secs / 3600
-    return if (hours > 0) "${hours}小时 ${mins}分" else "${mins}分钟"
 }

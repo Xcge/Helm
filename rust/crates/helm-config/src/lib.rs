@@ -8,8 +8,9 @@ pub mod tx;
 
 pub use clash_group_compat::{
     ensure_dynamic_rules_in_clash_yaml, normalize_clash_config, normalize_clash_url_test_groups,
-    ClashNormalizeOutcome, AUTO_INNER_MARKER, AUTO_INNER_SUFFIX, DYNAMIC_DIRECT_PROVIDER,
-    DYNAMIC_PROXY_PROVIDER,
+    sync_tun_in_clash_yaml, ClashNormalizeOutcome, AUTO_INNER_MARKER, AUTO_INNER_SUFFIX,
+    DYNAMIC_DIRECT_PROVIDER, DYNAMIC_PROXY_PROVIDER, PERMANENT_DIRECT_PROVIDER,
+    PERMANENT_PROXY_PROVIDER,
 };
 pub use clash_sub::{
     audit_clash_config, extract_subscription_block, restore_subscription_block, ClashAuditReport,
@@ -17,8 +18,8 @@ pub use clash_sub::{
 };
 pub use dynamic_rules::{
     format_rule_line, matches_connection, DynamicAction, DynamicApplyRequest, DynamicAuditEntry,
-    DynamicListSnapshot, DynamicMatchType, DynamicResetOutcome, DynamicRuleError, DynamicRuleStore,
-    DynamicUndoOutcome,
+    DynamicListSnapshot, DynamicMatchType, DynamicPromoteOutcome, DynamicResetOutcome,
+    DynamicRuleError, DynamicRuleStore, DynamicUndoOutcome,
 };
 pub use model::{
     ConfigValidationError, ConfigWarning, CoreConfig, CoreEngine, HelmdConfig, HotspotConfig,

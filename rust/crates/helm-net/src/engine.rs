@@ -151,29 +151,39 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
             }
         }
 
-        // 2. IPv6 协议栈启停准备（重启后内存追踪为空时仍执行惰性恢复，确保之前禁用的网卡可自动恢复 RA）
-        if cfg.routing.ipv6 {
-            let tracked = std::mem::take(&mut self.disabled_ipv6_ifaces);
-            let _ = self.sys.restore_ipv6_interfaces(
-                &cfg.hotspot.ap_list,
-                &cfg.routing.ipv6_disable_exclude,
-                &tracked,
-                false,
-            );
-        } else {
-            self.disabled_ipv6_ifaces = self
-                .sys
-                .disable_ipv6_interfaces(&cfg.hotspot.ap_list, &cfg.routing.ipv6_disable_exclude);
-        }
-
-        // 3. 非纯 TUN 模式下调优内核参数与 tether_offload，并探测 TPROXY 支持
+        // 2. 非纯 TUN 模式下调优内核参数与 tether_offload，并探测 TPROXY 支持
         let mut method = EffectiveMethod::from(cfg.proxy.method);
         if cfg.proxy.mode != ProxyMode::Core {
-            warnings.extend(self.sys.optimize_kernel_sysctls(cfg.hotspot.tether_offload));
+            warnings.extend(
+                self.sys
+                    .optimize_kernel_sysctls(cfg.hotspot.effective_tether_offload()),
+            );
             if method == EffectiveMethod::Tproxy && !self.backend.probe_tproxy_support() {
                 warnings.push("内核不支持 TPROXY，已自动降级至 REDIRECT_FALLBACK".to_string());
                 method = EffectiveMethod::RedirectFallback;
             }
+        }
+
+        // 3. IPv6 协议栈启停准备（纯 REDIRECT 模式强制禁用 IPv6 防止 Fake-IPv6 黑洞；切回 TPROXY 或关闭时自动恢复）
+        let all_share_ifaces = cfg.hotspot.all_share_ifaces();
+        let effective_disable_v6 = !cfg.routing.ipv6
+            || (cfg.proxy.mode != ProxyMode::Core
+                && matches!(
+                    method,
+                    EffectiveMethod::Redirect | EffectiveMethod::RedirectFallback
+                ));
+        if effective_disable_v6 {
+            self.disabled_ipv6_ifaces = self
+                .sys
+                .disable_ipv6_interfaces(&all_share_ifaces, &cfg.routing.ipv6_disable_exclude);
+        } else {
+            let tracked = std::mem::take(&mut self.disabled_ipv6_ifaces);
+            let _ = self.sys.restore_ipv6_interfaces(
+                &all_share_ifaces,
+                &cfg.routing.ipv6_disable_exclude,
+                &tracked,
+                false,
+            );
         }
 
         // 4. 合并最新本机 IP（若调用方未显式传入则自动枚举）
@@ -257,8 +267,9 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
 
         if !self.disabled_ipv6_ifaces.is_empty() || !cfg.routing.ipv6 {
             let tracked = std::mem::take(&mut self.disabled_ipv6_ifaces);
+            let all_share_ifaces = cfg.hotspot.all_share_ifaces();
             let _ = self.sys.restore_ipv6_interfaces(
-                &cfg.hotspot.ap_list,
+                &all_share_ifaces,
                 &cfg.routing.ipv6_disable_exclude,
                 &tracked,
                 true,
@@ -291,8 +302,9 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
 
         if !self.disabled_ipv6_ifaces.is_empty() || !cfg.routing.ipv6 {
             let tracked = std::mem::take(&mut self.disabled_ipv6_ifaces);
+            let all_share_ifaces = cfg.hotspot.all_share_ifaces();
             let _ = self.sys.restore_ipv6_interfaces(
-                &cfg.hotspot.ap_list,
+                &all_share_ifaces,
                 &cfg.routing.ipv6_disable_exclude,
                 &tracked,
                 true,
@@ -1162,5 +1174,60 @@ mod tests {
         assert!(!repaired.issues_before.is_empty());
         assert_eq!(repaired.effective_method, Some(EffectiveMethod::Tproxy));
         assert!(engine.check(&cfg).unwrap().ok);
+    }
+
+    #[test]
+    fn redirect_disables_ipv6_interfaces_and_restores_when_switching_back_to_tproxy() {
+        let mut cfg = HelmdConfig::default();
+        cfg.routing.ipv6 = true;
+        cfg.proxy.method = ProxyMethod::Redirect;
+        let ctx = FirewallRuntimeContext {
+            core_uid_gid: Some((0, 3005)),
+            ..Default::default()
+        };
+        let mut engine = FirewallEngine::new(MockBackend::new(true), MockSys::new());
+
+        let out = engine.enable(&cfg, &ctx).expect("REDIRECT 启用应成功");
+        assert_eq!(out.effective_method, EffectiveMethod::Redirect);
+        assert!(engine.check(&cfg).unwrap().ok);
+        assert_eq!(engine.sys().state.borrow().ipv6_restored_calls, 0);
+        assert_eq!(engine.disabled_ipv6_ifaces, vec!["wlan0".to_string()]);
+
+        // 切回 TPROXY 后应自动恢复先前因 REDIRECT 禁用的 IPv6 接口
+        cfg.proxy.method = ProxyMethod::Tproxy;
+        let out2 = engine.enable(&cfg, &ctx).expect("切回 TPROXY 应成功");
+        assert_eq!(out2.effective_method, EffectiveMethod::Tproxy);
+        assert_eq!(engine.sys().state.borrow().ipv6_restored_calls, 1);
+        assert!(engine.disabled_ipv6_ifaces.is_empty());
+    }
+
+    #[test]
+    fn tether_offload_disables_when_any_share_switch_enabled_and_enables_when_all_off() {
+        let ctx = FirewallRuntimeContext {
+            core_uid_gid: Some((0, 3005)),
+            ..Default::default()
+        };
+
+        for ap in [false, true] {
+            for usb in [false, true] {
+                for bt in [false, true] {
+                    let mut cfg = HelmdConfig::default();
+                    cfg.hotspot.enable_ap_proxy = ap;
+                    cfg.hotspot.enable_usb_proxy = usb;
+                    cfg.hotspot.enable_bt_proxy = bt;
+                    // 即使配置文件手动写了相反的 tether_offload，引擎也应严格遵循 !(ap || usb || bt)
+                    cfg.hotspot.tether_offload = ap || usb || bt;
+
+                    let mut engine = FirewallEngine::new(MockBackend::new(true), MockSys::new());
+                    engine.enable(&cfg, &ctx).expect("启用应成功");
+                    let expected = !(ap || usb || bt);
+                    assert_eq!(
+                        engine.sys().state.borrow().tether_offload_history,
+                        vec![expected],
+                        "ap={ap}, usb={usb}, bt={bt} 期望 tether_offload={expected}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,5 +1,8 @@
 package com.helm.app.feature.diagnostics
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -7,7 +10,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,13 +18,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -40,33 +43,46 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.helm.app.BuildConfig
 import com.helm.app.core.designsystem.BadgeTone
+import com.helm.app.core.designsystem.ConfirmTone
 import com.helm.app.core.designsystem.HyperBadge
 import com.helm.app.core.designsystem.HyperCard
 import com.helm.app.core.designsystem.HyperConfirmDialog
 import com.helm.app.core.designsystem.HyperListEntryRow
 import com.helm.app.core.designsystem.HyperOsTokens
+import com.helm.app.core.designsystem.HyperPillShape
 import com.helm.app.core.designsystem.HyperSegmentedControl
+import com.helm.app.core.designsystem.LocalHelmDarkTheme
 import com.helm.app.core.designsystem.OfflineFallbackBanner
 import com.helm.app.core.proto.ConfigTarget
+import com.helm.app.core.proto.CoreState
+import com.helm.app.core.proto.StatusSnapshot
 import com.helm.app.core.proto.formatCoreEngineLabel
+import com.helm.app.core.proto.formatUptime
+import com.helm.app.data.StatusRepository
 import com.helm.app.feature.config.ConfigUiState
 import com.helm.app.feature.config.EditorMode
 import com.helm.app.feature.config.SourceEditorSheet
+import java.util.Locale
 
 /**
- * 诊断页（v8.2 瘦身版）：
- * 主面仅保留「3 块（状态卡、内核卡、快捷工具行）+ 3 入口（订阅与设置 / 安全与授权 / 编辑源文件）+ 1 底栏按钮（紧急恢复网络）」。
+ * 诊断页（方案 A）：
+ * 主面保留「状态卡（一键修复）+ 代理内核卡 + 三宫格快捷工具 + 运行概况 2×2 数据卡 + 3 入口设置卡 + 底部双行极简致谢页脚」。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DiagnosticsScreen(
     state: DiagnosticsUiState,
     configState: ConfigUiState,
+    runtimeStatus: StatusSnapshot? = state.runtimeStatus,
+    ruleProviderCount: Int? = null,
     onFirewallRepair: () -> Unit,
     onSelectLogTab: (LogViewTab) -> Unit,
     onRefreshLogs: () -> Unit,
@@ -74,9 +90,6 @@ fun DiagnosticsScreen(
     onFlushFakeIp: () -> Unit,
     onDnsDomainChange: (String) -> Unit,
     onDnsQuery: () -> Unit,
-    onRequestEmergencyClean: () -> Unit,
-    onDismissEmergencyDialog: () -> Unit,
-    onConfirmEmergencyClean: () -> Unit,
     onOpenSubSettings: () -> Unit,
     onOpenSecurityAuth: () -> Unit,
     onOpenSourceEditor: (ConfigTarget) -> Unit,
@@ -94,6 +107,8 @@ fun DiagnosticsScreen(
     onConfirmSwitchCore: () -> Unit = {},
 ) {
     val busy = state.busyAction != null || state.isSwitchingCore
+    val context = LocalContext.current
+    val isDark = LocalHelmDarkTheme.current
     var showLogSheet by remember { mutableStateOf(false) }
     var showProbeSheet by remember { mutableStateOf(false) }
 
@@ -108,7 +123,7 @@ fun DiagnosticsScreen(
             OfflineFallbackBanner()
         }
 
-        // 主面块 1：状态卡（合并巡检与自愈）
+        // 主面块 1：状态卡（仅保留干净蓝胶囊「一键修复」，移除「恢复直连」按钮）
         HyperCard(contentPaddingDp = 16) {
             val issueCount = state.fwCheck?.takeIf { !it.ok }?.issues?.size ?: 0
             Row(
@@ -116,7 +131,7 @@ fun DiagnosticsScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
                         text = if (issueCount > 0) "异常 $issueCount 项" else "运行正常",
                         fontSize = 19.sp,
@@ -130,11 +145,26 @@ fun DiagnosticsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                HyperBadge(
-                    text = if (busy) "处理中" else "一键修复",
-                    tone = BadgeTone.BLUE,
-                    onClick = if (busy) null else onFirewallRepair,
-                )
+                Surface(
+                    modifier = Modifier
+                        .clip(HyperPillShape)
+                        .clickable(enabled = !busy, onClick = onFirewallRepair),
+                    shape = HyperPillShape,
+                    color = if (busy) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                ) {
+                    Text(
+                        text = if (busy) "处理中" else "一键修复",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.5.dp),
+                        maxLines = 1,
+                    )
+                }
             }
         }
 
@@ -177,6 +207,14 @@ fun DiagnosticsScreen(
             )
         }
 
+        // 主面块 4：运行概况紧凑 2×2 数据卡（方案 A）
+        RuntimeOverviewCard(
+            state = state,
+            runtimeStatus = runtimeStatus,
+            ruleProviderCount = ruleProviderCount,
+            isDark = isDark,
+        )
+
         // 3 个二级入口卡片
         HyperCard(contentPaddingDp = 15) {
             HyperListEntryRow(
@@ -210,24 +248,11 @@ fun DiagnosticsScreen(
             )
         }
 
-        // 底栏独立短按钮：紧急恢复网络
-        Button(
-            onClick = onRequestEmergencyClean,
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = HyperOsTokens.Danger.copy(alpha = 0.14f),
-                contentColor = HyperOsTokens.Danger,
-            ),
-            contentPadding = PaddingValues(vertical = 13.dp),
-        ) {
-            Text(
-                text = "紧急恢复网络",
-                fontWeight = FontWeight.Bold,
-                fontSize = 14.sp,
-            )
-        }
+        // 底部双行极简页脚（方案 2：直显项目主页与双核开源致谢）
+        DiagnosticsFooterCredits(
+            versionName = BuildConfig.VERSION_NAME,
+            onOpenUrl = { url -> openExternalUrl(context, url, onNotifyConfigMessage) },
+        )
 
         Spacer(modifier = Modifier.navigationBarsPadding().height(104.dp))
     }
@@ -273,17 +298,6 @@ fun DiagnosticsScreen(
         )
     }
 
-    if (state.showEmergencyDialog) {
-        HyperConfirmDialog(
-            title = "紧急恢复网络？",
-            message = "仅清除代理防火墙规则并恢复直连上网，不会删除任何订阅或配置。",
-            confirmText = "立即恢复",
-            isDanger = true,
-            onConfirm = onConfirmEmergencyClean,
-            onDismiss = onDismissEmergencyDialog,
-        )
-    }
-
     state.pendingSwitchTarget?.let { target ->
         val targetLabel = if (target.equals("meow", ignoreCase = true)) {
             "Meow-RS"
@@ -292,12 +306,254 @@ fun DiagnosticsScreen(
         }
         HyperConfirmDialog(
             title = "切换至 $targetLabel？",
-            message = "先做配置预检，通过后热切换内核；异常将自动回滚，个人配置不受影响。",
+            message = "先做预检再热切换内核，异常将自动回滚且不影响配置。",
             confirmText = "确认切换",
-            isDanger = false,
+            confirmTone = ConfirmTone.PRIMARY,
             onConfirm = onConfirmSwitchCore,
             onDismiss = onDismissSwitchCoreDialog,
         )
+    }
+}
+
+@Composable
+private fun RuntimeOverviewCard(
+    state: DiagnosticsUiState,
+    runtimeStatus: StatusSnapshot?,
+    ruleProviderCount: Int?,
+    isDark: Boolean,
+) {
+    val isCoreRunning = runtimeStatus?.coreState == CoreState.RUNNING
+    val statusDotColor = if (isCoreRunning) HyperOsTokens.Success else MaterialTheme.colorScheme.onSurfaceVariant
+    val statusText = when {
+        runtimeStatus == null -> "状态未加载"
+        isCoreRunning -> "${StatusRepository.resolveMethodOption(runtimeStatus).label} 运行中"
+        else -> "核心未运行"
+    }
+
+    val memText = formatMemoryKb(runtimeStatus?.coreRssKb)
+    val verText = runtimeStatus
+        ?.takeIf { it.coreEngine.equals(state.activeEngine, ignoreCase = true) }
+        ?.coreVersion
+        ?.takeIf { it.isNotBlank() }
+        ?: state.activeEngineInfo?.version?.takeIf { it.isNotBlank() }
+        ?: runtimeStatus?.coreVersion?.takeIf { it.isNotBlank() }
+        ?: "--"
+    val uptimeText = runtimeStatus
+        ?.takeIf { it.coreState == CoreState.RUNNING || it.uptimeSecs > 0L }
+        ?.let { formatUptime(it.uptimeSecs) }
+        ?: "--"
+    val rulesText = ruleProviderCount?.let { "$it 项" } ?: "--"
+
+    val cellBg = if (isDark) {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.60f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+    }
+
+    HyperCard(contentPaddingDp = 14) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "运行概况",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor),
+                )
+                Text(
+                    text = statusText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = statusDotColor,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RuntimeMetricCell(
+                    label = "运行内存",
+                    value = memText,
+                    containerColor = cellBg,
+                    modifier = Modifier.weight(1f),
+                )
+                RuntimeMetricCell(
+                    label = "核心版本",
+                    value = verText,
+                    containerColor = cellBg,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RuntimeMetricCell(
+                    label = "运行时长",
+                    value = uptimeText,
+                    containerColor = cellBg,
+                    modifier = Modifier.weight(1f),
+                )
+                RuntimeMetricCell(
+                    label = "规则集",
+                    value = rulesText,
+                    containerColor = cellBg,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuntimeMetricCell(
+    label: String,
+    value: String,
+    containerColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(containerColor)
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            fontSize = 10.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
+        Text(
+            text = value,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private fun formatMemoryKb(rssKb: Long?): String {
+    val kb = rssKb?.takeIf { it > 0L } ?: return "--"
+    return if (kb >= 1024L) {
+        String.format(Locale.US, "%.1f MB", kb / 1024.0)
+    } else {
+        "${kb} KB"
+    }
+}
+
+private const val HELM_REPO_URL = "https://github.com/Xcge/Helm"
+private const val MIHOMO_REPO_URL = "https://github.com/MetaCubeX/mihomo"
+private const val MEOW_RS_REPO_URL = "https://github.com/meow-rs/meow-rs"
+
+private fun openExternalUrl(
+    context: Context,
+    url: String,
+    onError: (String) -> Unit,
+) {
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Throwable) {
+        onError("未找到可用的浏览器应用")
+    }
+}
+
+@Composable
+private fun DiagnosticsFooterCredits(
+    versionName: String,
+    onOpenUrl: (String) -> Unit,
+) {
+    val line1Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+    val line2Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.56f)
+    val sepColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.40f)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "Helm v$versionName",
+                fontSize = 11.5.sp,
+                color = line1Color,
+            )
+            Text(
+                text = "·",
+                fontSize = 11.5.sp,
+                color = sepColor,
+            )
+            Text(
+                text = "GitHub ↗",
+                fontSize = 11.5.sp,
+                color = line1Color,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { onOpenUrl(HELM_REPO_URL) }
+                    .padding(horizontal = 3.dp, vertical = 2.dp),
+            )
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = "核心致谢：",
+                fontSize = 10.5.sp,
+                color = line2Color,
+            )
+            Text(
+                text = "Mihomo",
+                fontSize = 10.5.sp,
+                color = line2Color,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { onOpenUrl(MIHOMO_REPO_URL) }
+                    .padding(horizontal = 3.dp, vertical = 2.dp),
+            )
+            Text(
+                text = "·",
+                fontSize = 10.5.sp,
+                color = sepColor,
+            )
+            Text(
+                text = "Meow-RS",
+                fontSize = 10.5.sp,
+                color = line2Color,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { onOpenUrl(MEOW_RS_REPO_URL) }
+                    .padding(horizontal = 3.dp, vertical = 2.dp),
+            )
+        }
     }
 }
 

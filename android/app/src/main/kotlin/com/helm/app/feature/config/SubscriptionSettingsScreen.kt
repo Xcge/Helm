@@ -60,8 +60,10 @@ import com.helm.app.core.designsystem.HyperPillShape
 import com.helm.app.core.designsystem.HyperSectionHeader
 import com.helm.app.core.designsystem.HyperSegmentedControl
 import com.helm.app.core.designsystem.HyperSwitchRow
+import com.helm.app.core.designsystem.LocalHelmDarkTheme
 import com.helm.app.core.proto.ConfigSnapshotInfo
 import com.helm.app.core.proto.ConfigTarget
+import com.helm.app.data.ProxyMethodOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -195,30 +197,76 @@ fun SubscriptionSettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 实时预检反馈卡
+            // 实时预检反馈条（无阴影实色浅底 + 细边框，杜绝半透明阴影透底破版）
             AnimatedVisibility(visible = form.checkStatus != FormCheckStatus.Idle) {
+                val isDark = LocalHelmDarkTheme.current
                 when (val chk = form.checkStatus) {
-                    FormCheckStatus.Valid -> HyperCard(
-                        containerColor = HyperOsTokens.Success.copy(alpha = 0.14f),
-                        contentPaddingDp = 13,
-                    ) {
-                        Text(
-                            text = "✓ 配置有效，已生效",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = HyperOsTokens.Success,
-                        )
+                    FormCheckStatus.Valid -> {
+                        val bg = if (isDark) Color(0xFF132A1F) else Color(0xFFEAF7F0)
+                        val border = if (isDark) Color(0xFF22543D) else Color(0xFFB7E4C7)
+                        val fg = if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = bg,
+                            border = BorderStroke(1.dp, border),
+                            shadowElevation = 0.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "✓",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = fg,
+                                )
+                                Text(
+                                    text = "配置有效，已生效",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = fg,
+                                )
+                            }
+                        }
                     }
-                    is FormCheckStatus.Invalid -> HyperCard(
-                        containerColor = HyperOsTokens.Danger.copy(alpha = 0.14f),
-                        contentPaddingDp = 13,
-                    ) {
-                        Text(
-                            text = "✕ 校验失败：${chk.reason}",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = HyperOsTokens.Danger,
-                        )
+                    is FormCheckStatus.Invalid -> {
+                        val bg = if (isDark) Color(0xFF2D1619) else Color(0xFFFDEEEE)
+                        val border = if (isDark) Color(0xFF63262C) else Color(0xFFF5C2C7)
+                        val fg = if (isDark) Color(0xFFF87171) else Color(0xFFC81E1E)
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = bg,
+                            border = BorderStroke(1.dp, border),
+                            shadowElevation = 0.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "✕",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = fg,
+                                )
+                                Text(
+                                    text = "校验失败：${chk.reason}",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = fg,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
                     }
                     FormCheckStatus.Idle -> Unit
                 }
@@ -286,10 +334,34 @@ fun SubscriptionSettingsScreen(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 HyperSegmentedControl(
-                    options = listOf("TPROXY" to "TPROXY", "REDIRECT" to "REDIRECT", "MIXED" to "MIXED"),
-                    selected = form.proxyMethod,
-                    onSelect = { m -> onUpdateForm { it.copy(proxyMethod = m) } },
+                    options = ProxyMethodOption.entries.map { it to it.label },
+                    selected = form.proxyMethodOption,
+                    onSelect = { opt ->
+                        onUpdateForm { st ->
+                            when (opt) {
+                                ProxyMethodOption.TUN -> st.copy(
+                                    proxyMethodOption = ProxyMethodOption.TUN,
+                                    proxyMode = "core",
+                                )
+                                ProxyMethodOption.TPROXY,
+                                ProxyMethodOption.REDIRECT,
+                                ProxyMethodOption.MIXED -> st.copy(
+                                    proxyMethodOption = opt,
+                                    lastNonTunMethod = opt.name,
+                                    proxyMode = if (st.proxyMode == "core") "blacklist" else st.proxyMode,
+                                )
+                            }
+                        }
+                    },
                     enabled = !form.isSaving,
+                    disabledValues = if (form.isMeowCore) {
+                        setOf(ProxyMethodOption.MIXED, ProxyMethodOption.TUN)
+                    } else {
+                        emptySet()
+                    },
+                    onDisabledClick = {
+                        onNotify("当前核心 meow 仅支持 TPROXY / REDIRECT；如需 MIXED / TUN 请切换至 mihomo 核心")
+                    },
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -303,8 +375,27 @@ fun SubscriptionSettingsScreen(
                 HyperSegmentedControl(
                     options = listOf("blacklist" to "黑名单", "whitelist" to "白名单", "core" to "纯 Core"),
                     selected = form.proxyMode,
-                    onSelect = { m -> onUpdateForm { it.copy(proxyMode = m) } },
+                    onSelect = { m ->
+                        onUpdateForm { st ->
+                            val nextOpt = if (m == "core") {
+                                ProxyMethodOption.TUN
+                            } else if (st.proxyMethodOption == ProxyMethodOption.TUN) {
+                                runCatching { ProxyMethodOption.valueOf(st.lastNonTunMethod) }
+                                    .getOrDefault(ProxyMethodOption.TPROXY)
+                            } else {
+                                st.proxyMethodOption
+                            }
+                            st.copy(
+                                proxyMode = m,
+                                proxyMethodOption = nextOpt,
+                            )
+                        }
+                    },
                     enabled = !form.isSaving,
+                    disabledValues = if (form.isMeowCore) setOf("core") else emptySet(),
+                    onDisabledClick = {
+                        onNotify("当前核心 meow 仅支持黑名单 / 白名单；如需纯 Core (TUN) 请切换至 mihomo 核心")
+                    },
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -560,8 +651,8 @@ fun SubscriptionSettingsScreen(
     // 导入预检通过后的应用确认弹窗
     form.pendingImport?.let { preview ->
         HyperConfirmDialog(
-            title = "应用导入的配置？",
-            message = "文件「${preview.fileName}」已通过事务预检，将覆盖 ${configTargetShortLabel(preview.target)} 并自动留存快照。",
+            title = "应用导入配置？",
+            message = "「${preview.fileName}」已通过预检，将覆盖 ${configTargetShortLabel(preview.target)} 并留存快照。",
             confirmText = "立即应用",
             onConfirm = onConfirmImport,
             onDismiss = onDismissImport,

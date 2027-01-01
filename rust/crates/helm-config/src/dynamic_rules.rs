@@ -19,6 +19,10 @@ use crate::tx::{harden_dir_permissions, harden_file_permissions, NET_ADMIN_GID};
 
 const DIRECT_HEADER: &str = "# Helm v8.2 动态直连规则（由 helmd 自动托管，请勿手工修改）\n";
 const PROXY_HEADER: &str = "# Helm v8.2 动态代理规则（由 helmd 自动托管，请勿手工修改）\n";
+const PERMANENT_DIRECT_HEADER: &str =
+    "# Helm v8.2 永久直连规则（由 helmd 托管，不受一键恢复影响）\n";
+const PERMANENT_PROXY_HEADER: &str =
+    "# Helm v8.2 永久代理规则（由 helmd 托管，不受一键恢复影响）\n";
 const MAX_INACTIVE_AUDIT_RECORDS: usize = 200;
 
 static RECORD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -91,6 +95,14 @@ pub struct DynamicResetOutcome {
     pub cleared_entries: Vec<DynamicAuditEntry>,
 }
 
+/// 永久保存（从「临时变更」升级至「永久规则」）结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicPromoteOutcome {
+    pub record: DynamicAuditEntry,
+    pub target_file: String,
+    pub added: bool,
+}
+
 /// 动态规则引擎错误类型。
 #[derive(Debug, Error)]
 pub enum DynamicRuleError {
@@ -112,6 +124,8 @@ pub enum DynamicRuleError {
 pub struct DynamicRuleStore {
     direct_list_path: PathBuf,
     proxy_list_path: PathBuf,
+    permanent_direct_list_path: PathBuf,
+    permanent_proxy_list_path: PathBuf,
     audit_log_path: PathBuf,
     lock_path: PathBuf,
 }
@@ -122,6 +136,8 @@ impl DynamicRuleStore {
         Self {
             direct_list_path: etc_dir.join("dynamic_direct.list"),
             proxy_list_path: etc_dir.join("dynamic_proxy.list"),
+            permanent_direct_list_path: etc_dir.join("permanent_direct.list"),
+            permanent_proxy_list_path: etc_dir.join("permanent_proxy.list"),
             audit_log_path: run_dir.join("dynamic_audit.jsonl"),
             lock_path: run_dir.join(".dynamic_rules.lock"),
         }
@@ -135,11 +151,19 @@ impl DynamicRuleStore {
         &self.proxy_list_path
     }
 
+    pub fn permanent_direct_list_path(&self) -> &Path {
+        &self.permanent_direct_list_path
+    }
+
+    pub fn permanent_proxy_list_path(&self) -> &Path {
+        &self.permanent_proxy_list_path
+    }
+
     pub fn audit_log_path(&self) -> &Path {
         &self.audit_log_path
     }
 
-    /// 确保 `etc/dynamic_direct.list`、`etc/dynamic_proxy.list` 与 `run/` 目录存在且权限固化。
+    /// 确保 `etc/dynamic_*.list`、`etc/permanent_*.list` 与 `run/` 目录存在且权限固化（绝不触碰 `自定义规则.list`）。
     pub fn ensure_rule_files_exist(&self) -> Result<(), DynamicRuleError> {
         if let Some(run_dir) = self.lock_path.parent() {
             fs::create_dir_all(run_dir)?;
@@ -153,6 +177,18 @@ impl DynamicRuleStore {
         }
         if !self.proxy_list_path.exists() {
             atomic_write_hardened(&self.proxy_list_path, PROXY_HEADER.as_bytes())?;
+        }
+        if !self.permanent_direct_list_path.exists() {
+            atomic_write_hardened(
+                &self.permanent_direct_list_path,
+                PERMANENT_DIRECT_HEADER.as_bytes(),
+            )?;
+        }
+        if !self.permanent_proxy_list_path.exists() {
+            atomic_write_hardened(
+                &self.permanent_proxy_list_path,
+                PERMANENT_PROXY_HEADER.as_bytes(),
+            )?;
         }
         Ok(())
     }
@@ -251,6 +287,68 @@ impl DynamicRuleStore {
         Ok(DynamicResetOutcome {
             cleared_count,
             cleared_entries,
+        })
+    }
+
+    /// 将指定临时变更升级为永久规则（写入 `permanent_direct.list` 或 `permanent_proxy.list`），
+    /// 自动互斥清理对立永久文件中的同目标规则，并从「临时变更」列表移除该条记录。
+    pub fn promote_to_permanent(
+        &self,
+        record_id: &str,
+    ) -> Result<DynamicPromoteOutcome, DynamicRuleError> {
+        let _lock = self.acquire_lock()?;
+        self.ensure_rule_files_exist()?;
+
+        let mut entries = self.read_audit_entries()?;
+        let Some(pos) = entries.iter().position(|e| e.id == record_id && e.active) else {
+            return Err(DynamicRuleError::NotFound(record_id.to_string()));
+        };
+        let record = entries[pos].clone();
+
+        let (target_path, target_header, target_name, opposite_path, opposite_header) =
+            match record.new_action {
+                DynamicAction::Direct => (
+                    &self.permanent_direct_list_path,
+                    PERMANENT_DIRECT_HEADER,
+                    "permanent_direct.list",
+                    &self.permanent_proxy_list_path,
+                    PERMANENT_PROXY_HEADER,
+                ),
+                DynamicAction::Proxy => (
+                    &self.permanent_proxy_list_path,
+                    PERMANENT_PROXY_HEADER,
+                    "permanent_proxy.list",
+                    &self.permanent_direct_list_path,
+                    PERMANENT_DIRECT_HEADER,
+                ),
+            };
+
+        // 1. 清理对立永久文件中同规则行（同目标切换方向时避免冲突残留）
+        let opp_raw = fs::read_to_string(opposite_path).unwrap_or_default();
+        let (opp_next, opp_changed) =
+            remove_rule_line_from_list(&opp_raw, opposite_header, &record.rule_line);
+        if opp_changed {
+            atomic_write_hardened(opposite_path, opp_next.as_bytes())?;
+        }
+
+        // 2. 去重追加至目标永久文件（附简短来源与日期注释，保留文件已有全部内容）
+        let target_raw = fs::read_to_string(target_path).unwrap_or_default();
+        let date_str = format_utc8_date(now_unix_ms());
+        let comment = build_permanent_comment(&record.source_label, &date_str);
+        let (target_next, added) =
+            append_rule_line_to_list(&target_raw, target_header, &record.rule_line, &comment);
+        if added {
+            atomic_write_hardened(target_path, target_next.as_bytes())?;
+        }
+
+        // 3. 写入永久文件成功后再从临时变更清理该条记录
+        entries[pos].active = false;
+        self.persist_all(&mut entries)?;
+
+        Ok(DynamicPromoteOutcome {
+            record,
+            target_file: target_name.to_string(),
+            added,
         })
     }
 
@@ -484,6 +582,98 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn strip_rule_line_comment(line: &str) -> &str {
+    match line.find('#') {
+        Some(idx) => line[..idx].trim(),
+        None => line.trim(),
+    }
+}
+
+fn remove_rule_line_from_list(raw: &str, default_header: &str, rule_line: &str) -> (String, bool) {
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for line in raw.lines() {
+        let stripped = strip_rule_line_comment(line);
+        if !stripped.is_empty() && stripped == rule_line {
+            removed = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    if !removed {
+        return (raw.to_string(), false);
+    }
+    if kept.is_empty() {
+        return (default_header.to_string(), true);
+    }
+    let mut out = kept.join("\n");
+    out.push('\n');
+    (out, true)
+}
+
+fn append_rule_line_to_list(
+    raw: &str,
+    default_header: &str,
+    rule_line: &str,
+    comment: &str,
+) -> (String, bool) {
+    for line in raw.lines() {
+        let stripped = strip_rule_line_comment(line);
+        if !stripped.is_empty() && stripped == rule_line {
+            return (raw.to_string(), false);
+        }
+    }
+    let mut out = if raw.trim().is_empty() {
+        default_header.to_string()
+    } else {
+        let mut s = raw.to_string();
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s
+    };
+    if comment.is_empty() {
+        out.push_str(rule_line);
+    } else {
+        out.push_str(rule_line);
+        out.push_str(" # ");
+        out.push_str(comment);
+    }
+    out.push('\n');
+    (out, true)
+}
+
+fn build_permanent_comment(source_label: &str, date_str: &str) -> String {
+    let cleaned: String = source_label
+        .chars()
+        .filter(|c| !c.is_control() && *c != '#')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "系统 / 未知" || trimmed == "未知来源" {
+        date_str.to_string()
+    } else {
+        format!("{trimmed} · {date_str}")
+    }
+}
+
+/// 零依赖将 Unix 毫秒时间戳转换为北京时间（UTC+8）`YYYY-MM-DD`。
+fn format_utc8_date(ts_ms: u64) -> String {
+    let secs = (ts_ms / 1000).saturating_add(8 * 3600);
+    let days = (secs / 86_400) as i64;
+    // Howard Hinnant civil_from_days 算法
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -663,5 +853,100 @@ mod tests {
             "",
             "/data/app/com.xingin.xhs"
         ));
+    }
+
+    #[test]
+    fn promote_to_permanent_writes_dedupes_migrates_and_preserves_custom_rules() {
+        let dir = tempdir().unwrap();
+        let clash_dir = dir.path().join("clash");
+        let run_dir = dir.path().join("run");
+        let etc_dir = clash_dir.join("etc");
+        fs::create_dir_all(&etc_dir).unwrap();
+        let custom_path = etc_dir.join("自定义规则.list");
+        let custom_original = "# 用户手工维护规则\nDOMAIN-SUFFIX,douyin.com\n";
+        fs::write(&custom_path, custom_original).unwrap();
+
+        let store = DynamicRuleStore::from_dirs(&clash_dir, &run_dir);
+
+        // 1. 临时直连 -> 永久保存
+        let r1 = store
+            .apply(DynamicApplyRequest {
+                match_type: DynamicMatchType::Domain,
+                target: "api.example.com".to_string(),
+                action: DynamicAction::Direct,
+                source_label: "小红书".to_string(),
+                prev_action: "PROXY".to_string(),
+                prev_rule: "MATCH".to_string(),
+            })
+            .unwrap();
+        let p1 = store.promote_to_permanent(&r1.id).unwrap();
+        assert_eq!(p1.target_file, "permanent_direct.list");
+        assert!(p1.added);
+        assert!(store.list().unwrap().entries.is_empty());
+        assert!(!fs::read_to_string(store.direct_list_path())
+            .unwrap()
+            .contains("api.example.com"));
+        let perm_d = fs::read_to_string(store.permanent_direct_list_path()).unwrap();
+        assert!(perm_d.contains("DOMAIN,api.example.com # 小红书 · "));
+
+        // 2. 同目标再次临时直连并永久保存 -> 去重不重复追加
+        let r2 = store
+            .apply(DynamicApplyRequest {
+                match_type: DynamicMatchType::Domain,
+                target: "api.example.com".to_string(),
+                action: DynamicAction::Direct,
+                source_label: "小红书".to_string(),
+                prev_action: "DIRECT".to_string(),
+                prev_rule: "RULE-SET".to_string(),
+            })
+            .unwrap();
+        let p2 = store.promote_to_permanent(&r2.id).unwrap();
+        assert!(!p2.added);
+        assert_eq!(
+            fs::read_to_string(store.permanent_direct_list_path())
+                .unwrap()
+                .matches("DOMAIN,api.example.com")
+                .count(),
+            1
+        );
+
+        // 3. 同目标改方向为代理并永久保存 -> 自动从 permanent_direct 迁移到 permanent_proxy
+        let r3 = store
+            .apply(DynamicApplyRequest {
+                match_type: DynamicMatchType::Domain,
+                target: "api.example.com".to_string(),
+                action: DynamicAction::Proxy,
+                source_label: "小红书".to_string(),
+                prev_action: "DIRECT".to_string(),
+                prev_rule: "RULE-SET".to_string(),
+            })
+            .unwrap();
+        let p3 = store.promote_to_permanent(&r3.id).unwrap();
+        assert_eq!(p3.target_file, "permanent_proxy.list");
+        assert!(p3.added);
+        assert!(!fs::read_to_string(store.permanent_direct_list_path())
+            .unwrap()
+            .contains("DOMAIN,api.example.com"));
+        assert!(fs::read_to_string(store.permanent_proxy_list_path())
+            .unwrap()
+            .contains("DOMAIN,api.example.com"));
+
+        // 4. 一键恢复临时变更不影响永久规则，且自定义规则.list 字节级零变化
+        store
+            .apply(DynamicApplyRequest {
+                match_type: DynamicMatchType::IpCidr,
+                target: "1.1.1.1".to_string(),
+                action: DynamicAction::Direct,
+                source_label: "".to_string(),
+                prev_action: "PROXY".to_string(),
+                prev_rule: "MATCH".to_string(),
+            })
+            .unwrap();
+        let reset = store.reset().unwrap();
+        assert_eq!(reset.cleared_count, 1);
+        assert!(fs::read_to_string(store.permanent_proxy_list_path())
+            .unwrap()
+            .contains("DOMAIN,api.example.com"));
+        assert_eq!(fs::read_to_string(&custom_path).unwrap(), custom_original);
     }
 }

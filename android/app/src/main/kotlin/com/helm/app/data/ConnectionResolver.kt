@@ -17,6 +17,10 @@ data class ResolvedConnectionSource(
     val label: String,
     val subLabel: String? = null,
     val processName: String? = null,
+    val mac: String? = null,
+    val iface: String? = null,
+    val deviceIpv4: String? = null,
+    val customAlias: String? = null,
 )
 
 /** 供规则页「当前连接」渲染的富连接视图模型。 */
@@ -34,6 +38,7 @@ data class ActiveConnectionUi(
     val ruleSummary: String,
     val chainSummary: String,
     val isDirect: Boolean,
+    val isDnsHijack: Boolean = false,
     val defaultMatchType: DynamicRuleMatchType,
     val defaultMatchTarget: String,
     val rootDomainTarget: String?,
@@ -44,7 +49,8 @@ data class ActiveConnectionUi(
 /**
  * 活跃连接来源归属三层反查与规则粒度构造器（纯函数，易于 JVM 单测）。
  * - L1 本机应用：`sourceIP` 属本机且 `processPath` 命中已安装包名映射（中文应用名）；
- * - L2 热点/局域网外部设备：`sourceIP` 非本机网卡 IP 或命中邻居表（`热点设备 · IP` + MAC 尾号）；
+ * - L2 热点/局域网外部设备：`sourceIP` 非本机网卡 IP，按邻居表归并同 MAC 的 IPv4/IPv6，
+ *   主标题优先显示备注名，其次简洁名 `热点设备 · XX:XX`，未命中邻居表时对 IPv6 紧凑缩略；
  * - L3 系统/未知兜底：无法匹配应用与外部设备时返回 `系统 · <基名>` 或 `系统 / 未知`。
  */
 object ConnectionResolver {
@@ -71,11 +77,79 @@ object ConnectionResolver {
 
     private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
 
+    /** 纯字符串 IP 键规范化（去 `%zone`、trim、小写，不触发任何 DNS 查询）。 */
+    fun normalizeIpKey(raw: String): String =
+        raw.trim().substringBefore('%').trim().lowercase()
+
+    /** 邻居状态鲜活度权重（同 IP/同 MAC 归并时优先保留更鲜活记录）。 */
+    internal fun neighborStatePriority(state: String): Int = when (state.trim().uppercase()) {
+        "PERMANENT" -> 5
+        "REACHABLE" -> 4
+        "DELAY" -> 3
+        "PROBE" -> 2
+        "STALE" -> 1
+        else -> 0
+    }
+
+    /** 将邻居列表按规范化 IP 建立索引，重复 IP 保留状态更鲜活的记录。 */
+    fun indexNeighborsByIp(neighbors: Collection<NeighborEntry>): Map<String, NeighborEntry> {
+        val out = LinkedHashMap<String, NeighborEntry>(neighbors.size)
+        for (entry in neighbors) {
+            val key = normalizeIpKey(entry.ip)
+            if (key.isEmpty()) continue
+            val existing = out[key]
+            if (existing == null || neighborStatePriority(entry.state) > neighborStatePriority(existing.state)) {
+                out[key] = entry
+            }
+        }
+        return out
+    }
+
+    /** 按小写 MAC 归并设备的 IPv4 地址，优先保留状态更鲜活的记录。 */
+    fun buildIpv4ByMac(neighbors: Collection<NeighborEntry>): Map<String, String> {
+        val bestByMac = LinkedHashMap<String, NeighborEntry>()
+        for (entry in neighbors) {
+            val ip = normalizeIpKey(entry.ip)
+            if (ip.isEmpty() || ':' in ip) continue
+            val mac = normalizeMacKey(entry.mac)
+            if (mac.isEmpty()) continue
+            val existing = bestByMac[mac]
+            if (existing == null || neighborStatePriority(entry.state) > neighborStatePriority(existing.state)) {
+                bestByMac[mac] = entry
+            }
+        }
+        return bestByMac.mapValues { (_, entry) -> normalizeIpKey(entry.ip) }
+    }
+
+    /** 无邻居 MAC 时的兜底紧凑地址：IPv4 原样返回，IPv6 压缩为 `IPv6 (..末段)`。 */
+    internal fun compactIpFallback(ip: String): String {
+        val normalized = normalizeIpKey(ip)
+        if (normalized.isEmpty()) return "未知"
+        if (':' !in normalized) return normalized
+        val lastSeg = normalized.split(':').lastOrNull { it.isNotEmpty() }?.takeLast(6)
+        return if (!lastSeg.isNullOrEmpty()) "IPv6 (..$lastSeg)" else "IPv6"
+    }
+
+    /** 根据 MAC / 自定义备注 / 源 IP 生成热点设备主标题。 */
+    internal fun formatHotspotLabel(
+        sourceIp: String,
+        mac: String?,
+        customAlias: String?,
+    ): String {
+        val alias = customAlias?.trim()?.takeIf { it.isNotEmpty() }
+        if (alias != null) return alias
+        val macTail = mac?.takeIf { it.length >= 5 }?.takeLast(5)?.uppercase()
+        if (macTail != null) return "热点设备 · $macTail"
+        return "热点设备 · ${compactIpFallback(sourceIp)}"
+    }
+
     fun resolve(
         item: MihomoConnectionItem,
         appLabelMap: Map<String, String>,
         neighborsByIp: Map<String, NeighborEntry>,
         localIps: Set<String>,
+        deviceAliasesByMac: Map<String, String> = emptyMap(),
+        ipv4ByMac: Map<String, String> = buildIpv4ByMac(neighborsByIp.values),
     ): ActiveConnectionUi {
         val meta = item.metadata
         val sourceIp = meta.sourceIP.trim()
@@ -88,6 +162,8 @@ object ConnectionResolver {
             appLabelMap = appLabelMap,
             neighborsByIp = neighborsByIp,
             localIps = localIps,
+            deviceAliasesByMac = deviceAliasesByMac,
+            ipv4ByMac = ipv4ByMac,
         )
 
         val host = meta.host.trim()
@@ -102,7 +178,8 @@ object ConnectionResolver {
             else -> "${item.rule} · ${item.rulePayload}"
         }
         val chainSummary = item.chains.reversed().joinToString(" → ").ifBlank { "--" }
-        val isDirect = isDirectChain(item.chains)
+        val isDnsHijack = isDnsHijackChain(item.chains)
+        val isDirect = !isDnsHijack && isDirectChain(item.chains)
 
         val (defaultMatchType, defaultMatchTarget) = if (host.isNotBlank()) {
             DynamicRuleMatchType.DOMAIN to host
@@ -124,6 +201,7 @@ object ConnectionResolver {
             ruleSummary = ruleSummary,
             chainSummary = chainSummary,
             isDirect = isDirect,
+            isDnsHijack = isDnsHijack,
             defaultMatchType = defaultMatchType,
             defaultMatchTarget = defaultMatchTarget,
             rootDomainTarget = extractRootDomain(host),
@@ -138,6 +216,8 @@ object ConnectionResolver {
         appLabelMap: Map<String, String>,
         neighborsByIp: Map<String, NeighborEntry>,
         localIps: Set<String>,
+        deviceAliasesByMac: Map<String, String> = emptyMap(),
+        ipv4ByMac: Map<String, String> = buildIpv4ByMac(neighborsByIp.values),
     ): ResolvedConnectionSource {
         val localSource = isLocalSourceIp(sourceIp, localIps)
 
@@ -162,24 +242,35 @@ object ConnectionResolver {
             }
         }
 
-        // L2: 热点 / 局域网外部设备
+        // L2: 热点 / 局域网外部设备（按规范化 IP 查邻居并按 MAC 归并同设备 IPv4/IPv6）
         if (sourceIp.isNotEmpty() && !localSource) {
-            val neighbor = neighborsByIp[sourceIp]
-            val macTail = neighbor?.mac
-                ?.takeIf { it.length >= 5 }
-                ?.takeLast(5)
-                ?.uppercase()
-            val label = if (macTail != null) {
-                "热点设备 · $sourceIp · $macTail"
-            } else {
-                "热点设备 · $sourceIp"
+            val normalizedSourceIp = normalizeIpKey(sourceIp)
+            val neighbor = neighborsByIp[normalizedSourceIp] ?: neighborsByIp[sourceIp]
+            val mac = neighbor?.mac?.let(::normalizeMacKey)?.takeIf { it.isNotEmpty() }
+            val iface = neighbor?.iface?.trim()?.takeIf { it.isNotEmpty() }
+            val deviceIpv4 = mac?.let { ipv4ByMac[it] }
+                ?: normalizedSourceIp.takeIf { it.isNotEmpty() && ':' !in it }
+            val alias = mac?.let { deviceAliasesByMac[it] }?.trim()?.takeIf { it.isNotEmpty() }
+
+            val label = formatHotspotLabel(
+                sourceIp = normalizedSourceIp,
+                mac = mac,
+                customAlias = alias,
+            )
+            val subParts = buildList {
+                if (mac != null) add("MAC $mac")
+                if (iface != null) add("网卡 $iface")
+                if (deviceIpv4 != null) add(deviceIpv4)
             }
-            val sub = neighbor?.iface?.takeIf { it.isNotBlank() }?.let { "网卡 $it" }
             return ResolvedConnectionSource(
                 kind = ConnectionSourceKind.EXTERNAL_DEVICE,
                 label = label,
-                subLabel = sub,
+                subLabel = subParts.takeIf { it.isNotEmpty() }?.joinToString(" · "),
                 processName = null,
+                mac = mac,
+                iface = iface,
+                deviceIpv4 = deviceIpv4,
+                customAlias = alias,
             )
         }
 
@@ -200,6 +291,12 @@ object ConnectionResolver {
             )
         }
     }
+
+    internal fun isDnsHijackChain(chains: List<String>): Boolean =
+        chains.any { c ->
+            val t = c.trim()
+            t.contains("DNS_Hijack", ignoreCase = true) || t.equals("DNS", ignoreCase = true)
+        }
 
     internal fun isDirectChain(chains: List<String>): Boolean {
         val egress = chains.firstOrNull()?.trim().orEmpty()
@@ -230,11 +327,11 @@ object ConnectionResolver {
 
     private fun isLocalSourceIp(sourceIp: String, localIps: Set<String>): Boolean {
         if (sourceIp.isEmpty()) return true
-        val normalized = sourceIp.substringBefore('%')
+        val normalized = normalizeIpKey(sourceIp)
         if (normalized == "127.0.0.1" || normalized == "::1" || normalized.startsWith("127.")) {
             return true
         }
-        return normalized in localIps
+        return normalized in localIps || sourceIp.substringBefore('%') in localIps
     }
 
     private fun extractBaseName(path: String): String {

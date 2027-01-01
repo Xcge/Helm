@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use helm_config::{CoreEngine, HelmdConfig};
+use helm_config::{CoreEngine, HelmdConfig, ProxyMethod, ProxyMode};
 use helm_net::SysNetOps;
 use helm_proc::{FileLock, ProxyCore};
 use helm_proto::{CoreState, DaemonEventPayload, LogChannel};
@@ -218,6 +218,29 @@ fn auto_start_if_enabled(state: &Arc<Mutex<DaemonState>>) {
             "检测到 manual 或 disable 标记，跳过自动拉起",
         );
         return;
+    }
+
+    let _ = st.dynamic_rule_store().ensure_rule_files_exist();
+    if st.config.core.engine == CoreEngine::Meow && crate::rpc::config_requires_tun(&st.config) {
+        st.record_log(
+            LogChannel::Firewall,
+            "WARN",
+            "开机检测到 meow 核心配置了 MIXED/TUN，已自动回落为 TPROXY 防断网",
+        );
+        st.config.proxy.method = ProxyMethod::Tproxy;
+        if st.config.proxy.mode == ProxyMode::Core {
+            st.config.proxy.mode = ProxyMode::Blacklist;
+        }
+        let cfg_clone = st.config.clone();
+        st.core.update_config(cfg_clone);
+        let _ = st.persist_core_engine(CoreEngine::Meow);
+    }
+    if let Err(err) = st.sync_core_tun_for_firewall() {
+        st.record_log(
+            LogChannel::Firewall,
+            "WARN",
+            format!("开机预同步核心 TUN 配置告警：{err}"),
+        );
     }
 
     let start_res = match st.core.start() {
@@ -580,6 +603,32 @@ pub(crate) fn process_observation_tick(st: &mut DaemonState, exited: bool, is_al
         Ok(pid) => {
             st.desired_running = true;
             st.emit_core_state(CoreState::Running, Some(pid));
+            if st.firewall.phase() == helm_proto::FirewallPhase::Ready {
+                let ctx = st.build_runtime_ctx();
+                let fw_cfg = st.config.clone();
+                match st.firewall.enable(&fw_cfg, &ctx) {
+                    Ok(_) => {
+                        st.emit_firewall_phase();
+                        st.record_log(
+                            LogChannel::Firewall,
+                            "INFO",
+                            format!(
+                                "观察期回滚至 {} 后已同步重建防火墙规则（IPv6 DNS TPROXY -> {}）",
+                                to.as_str(),
+                                helm_net::ipv6_dns_tproxy_port(&fw_cfg)
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        st.emit_firewall_phase();
+                        st.record_log(
+                            LogChannel::Firewall,
+                            "ERROR",
+                            format!("观察期回滚至 {} 后重建防火墙规则失败：{e}", to.as_str()),
+                        );
+                    }
+                }
+            }
         }
         Err(e) => {
             st.record_log(

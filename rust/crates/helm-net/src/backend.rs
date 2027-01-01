@@ -364,11 +364,27 @@ impl SysNetOps for AndroidSysOps {
             let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
             run_checked(SYS_IP, &refs)?;
         }
+        if self.tun_device_exists(tun_dev) {
+            run_checked(
+                SYS_IP,
+                &["route", "replace", "default", "dev", tun_dev, "table", &tbl],
+            )?;
+        }
         Ok(())
     }
 
     fn remove_tun_forward_rules(&self, tun_dev: &str) {
         let tbl = ROUTE_TABLE_ID.to_string();
+        for _ in 0..4 {
+            if run_checked(
+                SYS_IP,
+                &["route", "del", "default", "dev", tun_dev, "table", &tbl],
+            )
+            .is_err()
+            {
+                break;
+            }
+        }
         for cmd in build_tun_rule_commands("del", tun_dev, &tbl, true) {
             let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
             for _ in 0..16 {

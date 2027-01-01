@@ -8,9 +8,11 @@ import com.helm.app.core.proto.ConfigSnapshotInfo
 import com.helm.app.core.proto.ConfigTarget
 import com.helm.app.core.proto.ConfigTxStatus
 import com.helm.app.data.ConfigRepository
-import com.helm.app.data.IpcWhitelistStatus
-import com.helm.app.data.SubscriptionSettingsPatcher
 import com.helm.app.data.HelmdTomlPatcher
+import com.helm.app.data.IpcWhitelistStatus
+import com.helm.app.data.ProxyMethodOption
+import com.helm.app.data.SubscriptionSettingsPatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -66,7 +68,9 @@ data class SubscriptionFormState(
     val backupSubUrl: String = "",
     val extraSubUrl: String = "",
     val subUpdateViaProxy: Boolean = false,
-    val proxyMethod: String = "TPROXY",
+    val coreEngine: String = "mihomo",
+    val proxyMethodOption: ProxyMethodOption = ProxyMethodOption.TPROXY,
+    val lastNonTunMethod: String = "TPROXY",
     val proxyMode: String = "blacklist",
     val ipv6Enabled: Boolean = true,
     val dnsForwardEnabled: Boolean = true,
@@ -77,7 +81,7 @@ data class SubscriptionFormState(
     val initialBackupSubUrl: String = "",
     val initialExtraSubUrl: String = "",
     val initialSubUpdateViaProxy: Boolean = false,
-    val initialProxyMethod: String = "TPROXY",
+    val initialProxyMethodOption: ProxyMethodOption = ProxyMethodOption.TPROXY,
     val initialProxyMode: String = "blacklist",
     val initialIpv6Enabled: Boolean = true,
     val initialDnsForwardEnabled: Boolean = true,
@@ -88,6 +92,9 @@ data class SubscriptionFormState(
     val allSnapshots: List<ConfigSnapshotInfo> = emptyList(),
     val pendingImport: PendingImportPreview? = null,
 ) {
+    val isMeowCore: Boolean
+        get() = coreEngine.equals("meow", ignoreCase = true)
+
     val subUrlsChanged: Boolean
         get() = subBlockFound && (
             mainSubUrl.trim() != initialMainSubUrl.trim() ||
@@ -100,7 +107,7 @@ data class SubscriptionFormState(
 
     val helmdFieldsChanged: Boolean
         get() = rawHelmdToml.isNotBlank() && (
-            proxyMethod != initialProxyMethod ||
+            proxyMethodOption != initialProxyMethodOption ||
                 proxyMode != initialProxyMode ||
                 ipv6Enabled != initialIpv6Enabled ||
                 dnsForwardEnabled != initialDnsForwardEnabled ||
@@ -202,10 +209,20 @@ class ConfigViewModel(
                     }
 
                     val t = helmd.content
-                    val method = (HelmdTomlPatcher.readValue(t, "proxy", "method") ?: "TPROXY").uppercase()
+                    val coreEngine = (HelmdTomlPatcher.readValue(t, "core", "engine") ?: "mihomo").lowercase()
+                    val rawMethod = (HelmdTomlPatcher.readValue(t, "proxy", "method") ?: "TPROXY").uppercase()
                         .let { if (it in setOf("TPROXY", "REDIRECT", "MIXED")) it else "TPROXY" }
                     val mode = (HelmdTomlPatcher.readValue(t, "proxy", "mode") ?: "blacklist").lowercase()
                         .let { if (it in setOf("blacklist", "whitelist", "core")) it else "blacklist" }
+                    val methodOption = if (mode == "core") {
+                        ProxyMethodOption.TUN
+                    } else {
+                        when (rawMethod) {
+                            "REDIRECT" -> ProxyMethodOption.REDIRECT
+                            "MIXED" -> ProxyMethodOption.MIXED
+                            else -> ProxyMethodOption.TPROXY
+                        }
+                    }
                     val ipv6 = HelmdTomlPatcher.readValue(t, "routing", "ipv6") != "false"
                     val dnsForward = HelmdTomlPatcher.readValue(t, "core", "mihomo_dns_forward") != "false"
                     val memLimit = HelmdTomlPatcher.readValue(t, "core", "mihomo_memlimit_mib") ?: "96"
@@ -225,7 +242,9 @@ class ConfigViewModel(
                         backupSubUrl = parsedSubs.backupUrl,
                         extraSubUrl = parsedSubs.extraUrl,
                         subUpdateViaProxy = viaProxy,
-                        proxyMethod = method,
+                        coreEngine = coreEngine,
+                        proxyMethodOption = methodOption,
+                        lastNonTunMethod = rawMethod,
                         proxyMode = mode,
                         ipv6Enabled = ipv6,
                         dnsForwardEnabled = dnsForward,
@@ -235,7 +254,7 @@ class ConfigViewModel(
                         initialBackupSubUrl = parsedSubs.backupUrl,
                         initialExtraSubUrl = parsedSubs.extraUrl,
                         initialSubUpdateViaProxy = viaProxy,
-                        initialProxyMethod = method,
+                        initialProxyMethodOption = methodOption,
                         initialProxyMode = mode,
                         initialIpv6Enabled = ipv6,
                         initialDnsForwardEnabled = dnsForward,
@@ -290,6 +309,23 @@ class ConfigViewModel(
             }
             return
         }
+        if (form.isMeowCore && (
+                form.proxyMethodOption == ProxyMethodOption.MIXED ||
+                    form.proxyMethodOption == ProxyMethodOption.TUN ||
+                    form.proxyMode == "core"
+                )
+        ) {
+            _uiState.update {
+                it.copy(
+                    subForm = form.copy(
+                        checkStatus = FormCheckStatus.Invalid(
+                            "meow 核心暂不支持 Android TUN，使用 MIXED / TUN 请先切换至 mihomo 核心",
+                        ),
+                    ),
+                )
+            }
+            return
+        }
 
         val needSubUrls = form.subUrlsChanged
         val needSubMode = form.subUpdateModeChanged
@@ -313,11 +349,21 @@ class ConfigViewModel(
         val patchedHelmd = if (needHelmd) {
             val memVal = form.memLimitMibText.trim().toInt()
             val gogcVal = form.gogcText.trim().toInt()
+            val effectiveMethod = if (form.proxyMethodOption == ProxyMethodOption.TUN) {
+                form.lastNonTunMethod
+            } else {
+                form.proxyMethodOption.name
+            }
+            val effectiveMode = if (form.proxyMethodOption == ProxyMethodOption.TUN) {
+                "core"
+            } else {
+                form.proxyMode
+            }
             HelmdTomlPatcher.patchValues(
                 form.rawHelmdToml,
                 listOf(
-                    Triple("proxy", "method", HelmdTomlPatcher.formatString(form.proxyMethod)),
-                    Triple("proxy", "mode", HelmdTomlPatcher.formatString(form.proxyMode)),
+                    Triple("proxy", "method", HelmdTomlPatcher.formatString(effectiveMethod)),
+                    Triple("proxy", "mode", HelmdTomlPatcher.formatString(effectiveMode)),
                     Triple("routing", "ipv6", form.ipv6Enabled.toString()),
                     Triple("core", "mihomo_dns_forward", form.dnsForwardEnabled.toString()),
                     Triple("core", "mihomo_memlimit_mib", memVal.toString()),
@@ -400,13 +446,23 @@ class ConfigViewModel(
                     )
                 }
                 if (patchedHelmd != null) {
-                    configRepo.applyConfig(
+                    val helmdTx = configRepo.applyConfig(
                         target = ConfigTarget.HELMD,
                         content = patchedHelmd,
                         dryRun = false,
                         expectedSha256 = form.helmdSha256,
                         reason = "更新基础网络与性能设置",
                     )
+                    try {
+                        configRepo.renewFirewallIfRunning()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (err: Throwable) {
+                        runSuspendCatching { configRepo.rollback(ConfigTarget.HELMD, helmdTx.snapshotId) }
+                        runSuspendCatching { configRepo.renewFirewallIfRunning() }
+                        val detail = err.message?.takeIf { it.isNotBlank() } ?: "未知错误"
+                        throw IllegalStateException("应用网络设置失败（已自动回滚）：$detail", err)
+                    }
                 }
             }
 
