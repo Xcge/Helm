@@ -282,9 +282,20 @@ private fun ActiveConnectionsPanel(
     onSetDeviceAlias: (String, String) -> Unit,
     onOpenAudit: () -> Unit,
 ) {
-    DisposableEffect(Unit) {
-        onStartPolling()
-        onDispose { onStopPolling() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> onStartPolling()
+                Lifecycle.Event.ON_PAUSE -> onStopPolling()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            onStopPolling()
+        }
     }
 
     val filtered = state.filteredConnections
@@ -576,7 +587,7 @@ private fun CompactConnectionCard(
         }
         "$secondaryAddr · $compactRule"
     }
-    val canSwitchDefault = !busy && conn.defaultMatchTarget.isNotBlank()
+    val canSwitchDefault = !busy && !conn.isDnsHijack && conn.defaultMatchTarget.isNotBlank()
 
     HyperCard(
         modifier = modifier.animateContentSize(HyperMotionTokens.expandSpringSize(reduced)),
@@ -600,6 +611,7 @@ private fun CompactConnectionCard(
             )
             val (badgeText, badgeTone) = when {
                 conn.isDnsHijack -> "DNS" to BadgeTone.AMBER
+                conn.isReject -> "拦截" to BadgeTone.RED
                 conn.isDirect -> "直连" to BadgeTone.GREEN
                 else -> "代理" to BadgeTone.BLUE
             }
@@ -696,100 +708,109 @@ private fun CompactConnectionCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                // 独立的「切到代理」/「切到直连」操作按钮（点击触发二次确认）
-                val isProxyActive = !conn.isDirect && !conn.isDnsHijack
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isProxyActive) {
-                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-                        } else {
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                        },
-                        border = BorderStroke(
-                            1.dp,
-                            if (isProxyActive) {
-                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-                            } else {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
-                            },
-                        ),
+                // 独立的「切到代理」/「切到直连」操作按钮（DNS_Hijack 内部劫持连接禁止切换动态规则）
+                val isProxyActive = !conn.isDirect && !conn.isDnsHijack && !conn.isReject
+                if (!conn.isDnsHijack) {
+                    Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = !isProxyActive && canSwitchDefault) {
-                                onRequestSwitchRule(
-                                    DynamicRuleAction.PROXY,
-                                    conn.defaultMatchType,
-                                    conn.defaultMatchTarget,
-                                )
-                            },
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Box(
-                            modifier = Modifier.padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (isProxyActive) "当前代理" else "切到代理",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isProxyActive) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isProxyActive) {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (isProxyActive) {
+                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
                                 } else {
-                                    MaterialTheme.colorScheme.primary
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
                                 },
-                            )
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !isProxyActive && canSwitchDefault) {
+                                    onRequestSwitchRule(
+                                        DynamicRuleAction.PROXY,
+                                        conn.defaultMatchType,
+                                        conn.defaultMatchTarget,
+                                    )
+                                },
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (isProxyActive) "当前代理" else "切到代理",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isProxyActive) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                )
+                            }
                         }
-                    }
 
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (conn.isDirect) {
-                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-                        } else {
-                            HyperOsTokens.Success.copy(alpha = 0.14f)
-                        },
-                        border = BorderStroke(
-                            1.dp,
-                            if (conn.isDirect) {
-                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (conn.isDirect) {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
                             } else {
-                                HyperOsTokens.Success.copy(alpha = 0.35f)
+                                HyperOsTokens.Success.copy(alpha = 0.14f)
                             },
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = !conn.isDirect && canSwitchDefault) {
-                                onRequestSwitchRule(
-                                    DynamicRuleAction.DIRECT,
-                                    conn.defaultMatchType,
-                                    conn.defaultMatchTarget,
-                                )
-                            },
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (conn.isDirect) "当前直连" else "切到直连",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (conn.isDirect) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                            border = BorderStroke(
+                                1.dp,
+                                if (conn.isDirect) {
+                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
                                 } else {
-                                    HyperOsTokens.Success
+                                    HyperOsTokens.Success.copy(alpha = 0.35f)
                                 },
-                            )
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !conn.isDirect && canSwitchDefault) {
+                                    onRequestSwitchRule(
+                                        DynamicRuleAction.DIRECT,
+                                        conn.defaultMatchType,
+                                        conn.defaultMatchTarget,
+                                    )
+                                },
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (conn.isDirect) "当前直连" else "切到直连",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (conn.isDirect) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                    } else {
+                                        HyperOsTokens.Success
+                                    },
+                                )
+                            }
                         }
                     }
+                } else {
+                    Text(
+                        text = "内部 DNS 劫持连接，不支持切换直连/代理规则",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
                 }
 
                 // 辅助操作行：匹配粒度与断开连接
@@ -813,12 +834,13 @@ private fun CompactConnectionCard(
                                 onClick = if (!busy) onEditDeviceAlias else null,
                             )
                         }
-                        Box {
-                            HyperBadge(
-                                text = "粒度 ▾",
-                                tone = BadgeTone.GRAY,
-                                onClick = if (!busy) ({ showGranularityMenu = true }) else null,
-                            )
+                        if (!conn.isDnsHijack) {
+                            Box {
+                                HyperBadge(
+                                    text = "粒度 ▾",
+                                    tone = BadgeTone.GRAY,
+                                    onClick = if (!busy) ({ showGranularityMenu = true }) else null,
+                                )
                             DropdownMenu(
                                 expanded = showGranularityMenu,
                                 onDismissRequest = { showGranularityMenu = false },
@@ -851,6 +873,7 @@ private fun CompactConnectionCard(
                                     )
                                 }
                             }
+                        }
                         }
                         HyperBadge(
                             text = "断开",

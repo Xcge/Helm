@@ -118,7 +118,7 @@ class NodesViewModel(
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            errorMessage = err.message ?: "获取节点列表失败（请确认 mihomo 核心正在运行）",
+                            errorMessage = err.message ?: "获取节点列表失败（请确认代理核心正在运行）",
                         )
                     }
                 }
@@ -347,7 +347,7 @@ class NodesViewModel(
                                 testingNodes = cur.testingNodes - nodeNames,
                             )
                         }
-                        GroupTestOutcome.Failed("无法连接核心，请确认 mihomo 正在运行")
+                        GroupTestOutcome.Failed("无法连接代理核心，请确认核心正在运行")
                     }
                 },
             )
@@ -420,12 +420,17 @@ class NodesViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isUpdatingSub = true) }
             runSuspendCatching { proxyRepo.updateAllProviders() }
-                .onSuccess { count ->
+                .onSuccess { summary ->
                     _uiState.update { it.copy(isUpdatingSub = false) }
-                    _messages.trySend(
-                        if (count > 0) "已刷新 $count 个机场订阅" else "当前配置未定义外部 HTTP Proxy Provider",
-                    )
-                    refresh()
+                    val msg = when {
+                        summary.total == 0 -> "当前配置未定义外部 HTTP Proxy Provider"
+                        summary.activeFailedNames.isEmpty() -> "已刷新 ${summary.succeeded} 个机场订阅"
+                        else -> "已刷新 ${summary.succeeded} 个订阅，${summary.activeFailedNames.joinToString("、")} 刷新失败"
+                    }
+                    _messages.trySend(msg)
+                    if (summary.succeeded > 0) {
+                        refresh()
+                    }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isUpdatingSub = false) }

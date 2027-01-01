@@ -117,7 +117,7 @@ data class RulesUiState(
             return activeConnections.filter { conn ->
                 val matchesFilter = when (connectionFilter) {
                     ConnectionFilter.ALL -> true
-                    ConnectionFilter.PROXY -> !conn.isDirect && !conn.isDnsHijack
+                    ConnectionFilter.PROXY -> !conn.isDirect && !conn.isDnsHijack && !conn.isReject
                     ConnectionFilter.DIRECT -> conn.isDirect
                     ConnectionFilter.HOTSPOT -> conn.source.kind == ConnectionSourceKind.EXTERNAL_DEVICE
                     ConnectionFilter.UNKNOWN -> conn.source.kind == ConnectionSourceKind.SYSTEM_UNKNOWN
@@ -177,6 +177,7 @@ class RulesViewModel(
     val messages = _messages.receiveAsFlow()
 
     private var wifiLoadJob: Job? = null
+    private var appsLoadJob: Job? = null
     private var rulesLoadJob: Job? = null
     private var connectionsPollJob: Job? = null
     private var connectionsRefreshJob: Job? = null
@@ -207,7 +208,8 @@ class RulesViewModel(
     }
 
     fun loadApps() {
-        viewModelScope.launch {
+        if (appsLoadJob?.isActive == true) return
+        appsLoadJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runSuspendCatching { appFilterRepo.loadSnapshot() }
                 .onSuccess { snap ->
@@ -521,6 +523,8 @@ class RulesViewModel(
 
     // ==================== Wi-Fi / 热点与规则集 ====================
 
+    private var lastCommittedPolicy: NetworkPolicySettings? = null
+
     fun loadWifiAndHotspot() {
         wifiLoadJob?.cancel()
         wifiLoadJob = viewModelScope.launch {
@@ -530,6 +534,7 @@ class RulesViewModel(
                 val policy = configRepo.loadNetworkPolicySettings()
                 wifi to policy
             }.onSuccess { (wifi, policy) ->
+                lastCommittedPolicy = policy
                 _uiState.update {
                     it.copy(currentWifi = wifi, policy = policy, isLoading = false, wifiErrorMessage = null)
                 }
@@ -542,20 +547,26 @@ class RulesViewModel(
     }
 
     fun updatePolicy(transform: (NetworkPolicySettings) -> NetworkPolicySettings) {
+        if (_uiState.value.busyAction != null) return
         _uiState.update { it.copy(policy = transform(it.policy)) }
     }
 
-    /** 开关或名单变更后直接原子保存生效（未加载配置时安全跳过防覆盖）。 */
+    /** 开关或名单变更后直接原子保存生效（未加载配置或正在提交时安全跳过，失败自动回滚本地状态）。 */
     fun updateAndSavePolicy(transform: (NetworkPolicySettings) -> NetworkPolicySettings) {
-        val current = _uiState.value.policy
-        if (current.sha256.isBlank()) {
+        if (_uiState.value.busyAction != null) return
+        val previousPolicy = _uiState.value.policy
+        if (previousPolicy.sha256.isBlank()) {
             _messages.trySend("配置尚未加载，请先刷新")
             return
         }
-        val next = transform(current)
+        val next = transform(previousPolicy)
         _uiState.update { it.copy(policy = next) }
-        runBusy("正在保存网络策略...") {
+        runBusy(
+            label = "正在保存网络策略...",
+            onFailure = { _uiState.update { it.copy(policy = previousPolicy) } },
+        ) {
             val saved = configRepo.saveNetworkPolicySettings(next)
+            lastCommittedPolicy = saved
             _uiState.update { it.copy(policy = saved, wifiErrorMessage = null) }
             _messages.trySend("网络策略已生效")
         }
@@ -566,6 +577,7 @@ class RulesViewModel(
     }
 
     fun addSsidToActiveList(ssidRaw: String) {
+        if (_uiState.value.busyAction != null) return
         val ssid = ssidRaw.trim()
         if (ssid.isEmpty()) return
         _uiState.update { st ->
@@ -580,6 +592,7 @@ class RulesViewModel(
     }
 
     fun removeSsidFromActiveList(ssid: String) {
+        if (_uiState.value.busyAction != null) return
         _uiState.update { st ->
             val p = st.policy
             val nextPolicy = if (p.wifiListMode == "whitelist") {
@@ -592,13 +605,23 @@ class RulesViewModel(
     }
 
     fun saveWifiAndHotspot() {
+        if (_uiState.value.busyAction != null) return
         val policy = _uiState.value.policy
         if (policy.sha256.isBlank()) {
             _messages.trySend("尚未成功加载当前配置，已阻止空表单覆盖，请先重试加载")
             return
         }
-        runBusy("正在原子提交 Wi-Fi 与热点策略...") {
+        val rollbackTarget = lastCommittedPolicy
+        runBusy(
+            label = "正在原子提交 Wi-Fi 与热点策略...",
+            onFailure = {
+                if (rollbackTarget != null) {
+                    _uiState.update { it.copy(policy = rollbackTarget) }
+                }
+            },
+        ) {
             val saved = configRepo.saveNetworkPolicySettings(policy)
+            lastCommittedPolicy = saved
             _uiState.update { it.copy(policy = saved, wifiErrorMessage = null) }
             _messages.trySend("Wi-Fi 旁路与热点策略已保存生效")
         }
@@ -675,11 +698,16 @@ class RulesViewModel(
         }
     }
 
-    private fun runBusy(label: String, block: suspend () -> Unit) {
+    private fun runBusy(
+        label: String,
+        onFailure: ((Throwable) -> Unit)? = null,
+        block: suspend () -> Unit,
+    ) {
         if (_uiState.value.busyAction != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(busyAction = label) }
             runSuspendCatching { block() }.onFailure { err ->
+                onFailure?.invoke(err)
                 _messages.trySend(err.message ?: "操作执行失败")
             }
             _uiState.update { it.copy(busyAction = null) }

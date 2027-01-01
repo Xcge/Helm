@@ -152,6 +152,20 @@ impl RouteRuleSnapshot {
             .lines()
             .any(|line| line.trim_start().starts_with(&prefix))
     }
+
+    pub fn has_v6_rule_pref(&self, pref: u32) -> bool {
+        let prefix = format!("{pref}:");
+        self.v6_rules
+            .lines()
+            .any(|line| line.trim_start().starts_with(&prefix))
+    }
+
+    pub fn has_tun_default_route(&self, dev: &str) -> bool {
+        self.v4_table_2024.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("default ") && has_flag_pair(trimmed, "dev", dev)
+        })
+    }
 }
 
 /// 一次完整网络状态快照（供 `check_rules` 与 `check_clean` 在内存中校验）。
@@ -235,12 +249,19 @@ pub fn check_rules(cfg: &HelmdConfig, method: EffectiveMethod, dump: &NetStateDu
             missing.push(format!("tun:{dev}"));
         }
         if cfg.hotspot.any_share_proxy_enabled() {
-            for pref in [5000, 5010, 5020, 5030, 5040, 5050, 6000, 7000, 8000] {
+            for pref in [5000, 5010, 5020, 5025, 5030, 5040, 5050, 6000, 7000] {
                 if !dump.routes.has_v4_rule_pref(pref) {
                     missing.push(format!("tun-ip-{pref}"));
                 }
             }
             check_tun_forward_present(&dump.v4, &dump.v6, dev, &mut missing);
+            if !cfg.hotspot.bypassed_share_ifaces().is_empty()
+                && !dump
+                    .v4
+                    .has_jump(TableKind::Mangle, "PREROUTING", "HELM_TUN_BYPASS")
+            {
+                missing.push("mangle/PREROUTING/HELM_TUN_BYPASS".to_string());
+            }
         } else if !dump.routes.has_v4_rule_pref(8990) {
             missing.push("tun-ip-8990".to_string());
         }
@@ -431,6 +452,13 @@ pub fn check_rules(cfg: &HelmdConfig, method: EffectiveMethod, dump: &NetStateDu
                 }
                 if cfg.hotspot.any_share_proxy_enabled() {
                     check_tun_forward_present(&dump.v4, &dump.v6, dev, &mut missing);
+                    if !cfg.hotspot.bypassed_share_ifaces().is_empty()
+                        && !dump
+                            .v4
+                            .has_jump(TableKind::Mangle, "PREROUTING", "HELM_TUN_BYPASS")
+                    {
+                        missing.push("mangle/PREROUTING/HELM_TUN_BYPASS".to_string());
+                    }
                 }
             }
         }
@@ -600,6 +628,32 @@ pub fn check_clean(cfg: &HelmdConfig, dump: &NetStateDump) -> CheckReport {
     }
     if dump.routes.has_mark_route(true) {
         bad.push("ip6-route-2024".to_string());
+    }
+    for pref in [5000, 5010, 5020, 5025, 5030, 5040, 5050, 6000, 7000] {
+        if dump.routes.has_v4_rule_pref(pref) {
+            bad.push(format!("tun-ip-{pref}"));
+        }
+    }
+    if dump.routes.has_v4_rule_pref(8990) {
+        bad.push("tun-ip-8990".to_string());
+    }
+    if dump.routes.has_v6_rule_pref(8990) {
+        bad.push("tun-ip6-8990".to_string());
+    }
+    if dump.routes.has_tun_default_route(dev) {
+        bad.push(format!("tun-route-2024:{dev}"));
+    }
+
+    let fake4 = cfg.routing.fake_ip_range_v4.to_string();
+    for chain in ["OUTPUT", "PREROUTING"] {
+        if dump.v4.has_rule_matching(TableKind::Nat, chain, |r| {
+            has_flag_pair(r, "-d", &fake4)
+                && rule_has_proto(r, "icmp")
+                && rule_has_target(r, "DNAT")
+                && has_flag_pair(r, "--to-destination", "127.0.0.1")
+        }) {
+            bad.push(format!("v4/nat/{chain}/fake-icmp-dnat"));
+        }
     }
 
     if dump
@@ -945,5 +999,39 @@ mod tests {
         let mismatch = check_rules(&mihomo_cfg, EffectiveMethod::Tproxy, &meow_dump);
         assert!(!mismatch.ok);
         assert!(mismatch.issues.iter().any(|i| i == "dns-v6-external"));
+    }
+
+    #[test]
+    fn check_clean_catches_tun_routes_rules_and_fake_icmp_dnat() {
+        let cfg = HelmdConfig::default();
+        let dirty_dump = NetStateDump {
+            v4: IptablesSnapshot::parse(
+                "*nat\n-A OUTPUT -d 198.18.0.0/16 -p icmp -j DNAT --to-destination 127.0.0.1\n\
+                 -A PREROUTING -d 198.18.0.0/16 -p icmp -j DNAT --to-destination 127.0.0.1\nCOMMIT\n",
+            ),
+            v6: IptablesSnapshot::default(),
+            routes: RouteRuleSnapshot {
+                v4_rules: "5000:\tfrom all iif lo goto 6000\n8990:\tfrom all not iif lo goto 9010\n"
+                    .to_string(),
+                v6_rules: "8990:\tfrom all not iif lo goto 9010\n".to_string(),
+                v4_table_2024: "default dev Meta scope link\n".to_string(),
+                v6_table_2024: String::new(),
+            },
+            tun_device_present: true,
+        };
+        let report = check_clean(&cfg, &dirty_dump);
+        assert!(!report.ok);
+        assert!(report.issues.iter().any(|i| i == "tun-ip-5000"));
+        assert!(report.issues.iter().any(|i| i == "tun-ip-8990"));
+        assert!(report.issues.iter().any(|i| i == "tun-ip6-8990"));
+        assert!(report.issues.iter().any(|i| i == "tun-route-2024:Meta"));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i == "v4/nat/OUTPUT/fake-icmp-dnat"));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i == "v4/nat/PREROUTING/fake-icmp-dnat"));
     }
 }

@@ -62,9 +62,9 @@ su -c '/data/adb/helm/bin/helmctl rpc logs.tail "{\"channel\":\"helmd\",\"max_li
 
 | 路径 | 权限 / 标签 | 用途 |
 | :--- | :--- | :--- |
-| `/data/adb/helm/helmd.toml` | `0644 root:net_admin` | Helm v8 强类型主配置文件 |
-| `/data/adb/helm/clash/config.yaml` | `0644 root:net_admin` | Mihomo 核心配置文件 |
-| `/data/adb/helm/.snapshots/` | `root:net_admin` | 配置原子事务历史快照（每目标最多保留 5 份） |
+| `/data/adb/helm/helmd.toml` | `0640 root:net_admin` | Helm v8 强类型主配置文件 |
+| `/data/adb/helm/clash/config.yaml` | `0640 root:net_admin` | Mihomo 核心配置文件 |
+| `/data/adb/helm/.snapshots/` | `0750 root:net_admin` | 配置原子事务历史快照（每目标最多保留 5 份，单文件 `0640`） |
 | `/data/adb/helm/run/helmd.log` | 定长 2 MB × 3 | `helmd` 守护进程轮转日志 |
 | `/dev/.helm/helmd.sock` | `0666` / `u:object_r:helmd_socket:s0` | APK 与 `helmctl` 控制面 UDS（内核 `SO_PEERCRED` + 证书双鉴权） |
-| `/dev/.helm/core.sock` | `0660 root:net_admin` | `mihomo` 内部控制 UDS（仅 `helmd` 可访问，禁止第三方 App 直连） |
+| `/dev/.helm/core.sock` | `0600 root:net_admin` | `mihomo` / `meow` 内部控制 UDS（仅 `helmd` 可访问，禁止第三方 App 直连） |

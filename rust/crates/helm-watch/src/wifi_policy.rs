@@ -59,61 +59,169 @@ pub fn probe_wifi_status() -> WifiSnapshot {
     WifiSnapshot::default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmdWifiRole {
+    Primary,
+    ScanOnly,
+    SoftAp,
+    SecondaryOrOther,
+    Unknown,
+}
+
+#[derive(Debug, Default)]
+struct CmdWifiSection {
+    role: Option<CmdWifiRole>,
+    connected: bool,
+    ssid: Option<String>,
+    bssid: Option<String>,
+}
+
+impl CmdWifiSection {
+    fn into_snapshot(self) -> WifiSnapshot {
+        WifiSnapshot {
+            connected: self.connected || self.ssid.is_some() || self.bssid.is_some(),
+            ssid: self.ssid,
+            bssid: self.bssid,
+        }
+    }
+}
+
+fn parse_cmd_wifi_role(line: &str) -> Option<CmdWifiRole> {
+    if !line.contains("role=") {
+        return None;
+    }
+    if line.contains("ROLE_CLIENT_PRIMARY") {
+        Some(CmdWifiRole::Primary)
+    } else if line.contains("ROLE_CLIENT_SCAN_ONLY") {
+        Some(CmdWifiRole::ScanOnly)
+    } else if line.contains("ROLE_SOFTAP") {
+        Some(CmdWifiRole::SoftAp)
+    } else {
+        Some(CmdWifiRole::SecondaryOrOther)
+    }
+}
+
 /// 解析 `cmd wifi status` 输出（已在 Android 17 真机核实：`WifiInfo: SSID: "xxx", BSSID: aa:bb:...`）。
+///
+/// 按段落 `role=` 隔离多个 `ClientModeManager` / `SoftApManager` 实例，优先取 `ROLE_CLIENT_PRIMARY`，
+/// 避免双 Wi-Fi 辅接口、扫描态（`ROLE_CLIENT_SCAN_ONLY`）或热点 AP（`ROLE_SOFTAP_TETHERED`）覆盖主连接信息。
 pub fn parse_cmd_wifi_status(output: &str) -> WifiSnapshot {
-    let mut ssid = None;
-    let mut bssid = None;
-    let mut connected = false;
+    let mut sections: Vec<CmdWifiSection> = Vec::new();
+    let mut current = CmdWifiSection {
+        role: Some(CmdWifiRole::Unknown),
+        ..Default::default()
+    };
 
     for line in output.lines() {
         let trimmed = line.trim();
+        if let Some(new_role) = parse_cmd_wifi_role(trimmed) {
+            if current.role.is_some()
+                && (current.connected
+                    || current.ssid.is_some()
+                    || current.bssid.is_some()
+                    || current.role != Some(CmdWifiRole::Unknown))
+            {
+                sections.push(current);
+            }
+            current = CmdWifiSection {
+                role: Some(new_role),
+                ..Default::default()
+            };
+            continue;
+        }
+
         if let Some(rest) = trimmed.strip_prefix("Wifi is connected to ") {
-            connected = true;
-            if ssid.is_none() {
-                ssid = clean_ssid(rest);
+            current.connected = true;
+            if current.ssid.is_none() {
+                current.ssid = clean_ssid(rest);
             }
         }
         // 优先解析顶层明文 WifiInfo 行（避开 NetworkCapabilities 中脱敏的 TransportInfo）
         if trimmed.starts_with("WifiInfo:") {
             if trimmed.contains("Supplicant state: COMPLETED") {
-                connected = true;
+                current.connected = true;
             }
             if let Some(s) = extract_field(trimmed, "SSID:") {
                 if let Some(clean) = clean_ssid(&s) {
-                    ssid = Some(clean);
+                    current.ssid = Some(clean);
                 }
             }
             if let Some(b) = extract_field(trimmed, "BSSID:") {
                 if let Some(clean) = clean_bssid(&b) {
-                    bssid = Some(clean);
+                    current.bssid = Some(clean);
                 }
             }
         }
     }
+    sections.push(current);
 
-    WifiSnapshot {
-        connected: connected || ssid.is_some() || bssid.is_some(),
-        ssid,
-        bssid,
+    let has_primary = sections
+        .iter()
+        .any(|s| s.role == Some(CmdWifiRole::Primary));
+
+    if has_primary {
+        let primary_snaps: Vec<WifiSnapshot> = sections
+            .into_iter()
+            .filter(|s| s.role == Some(CmdWifiRole::Primary))
+            .map(CmdWifiSection::into_snapshot)
+            .collect();
+        if let Some(best) = primary_snaps
+            .iter()
+            .find(|s| s.connected && (s.ssid.is_some() || s.bssid.is_some()))
+        {
+            return best.clone();
+        }
+        if let Some(conn) = primary_snaps.into_iter().find(|s| s.connected) {
+            return conn;
+        }
+        return WifiSnapshot::default();
     }
+
+    let client_snaps: Vec<WifiSnapshot> = sections
+        .into_iter()
+        .filter(|s| !matches!(s.role, Some(CmdWifiRole::ScanOnly | CmdWifiRole::SoftAp)))
+        .map(CmdWifiSection::into_snapshot)
+        .collect();
+    if let Some(best) = client_snaps
+        .iter()
+        .find(|s| s.connected && (s.ssid.is_some() || s.bssid.is_some()))
+    {
+        return best.clone();
+    }
+    client_snaps
+        .into_iter()
+        .find(|s| s.connected)
+        .unwrap_or_default()
 }
 
-/// 降级解析 `dumpsys wifi` 输出中的 `mWifiInfo` 行。
+/// 降级解析 `dumpsys wifi` 输出中的 `mWifiInfo` 行：
+/// 遍历全部实例，优先返回首个 `Supplicant state: COMPLETED` 且具备有效 SSID 或 BSSID 的快照。
 pub fn parse_dumpsys_wifi(output: &str) -> WifiSnapshot {
+    let mut fallback: Option<WifiSnapshot> = None;
     for line in output.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("mWifiInfo ") {
-            let connected = trimmed.contains("Supplicant state: COMPLETED");
+            let completed = trimmed.contains("Supplicant state: COMPLETED");
             let ssid = extract_field(trimmed, "SSID:").and_then(|s| clean_ssid(&s));
             let bssid = extract_field(trimmed, "BSSID:").and_then(|b| clean_bssid(&b));
-            return WifiSnapshot {
-                connected: connected || ssid.is_some() || bssid.is_some(),
-                ssid,
-                bssid,
-            };
+            let has_identity = ssid.is_some() || bssid.is_some();
+            if completed && has_identity {
+                return WifiSnapshot {
+                    connected: true,
+                    ssid,
+                    bssid,
+                };
+            }
+            if fallback.is_none() && (completed || has_identity) {
+                fallback = Some(WifiSnapshot {
+                    connected: true,
+                    ssid,
+                    bssid,
+                });
+            }
         }
     }
-    WifiSnapshot::default()
+    fallback.unwrap_or_default()
 }
 
 /// 根据 `NetworkControlConfig` 与当前 WiFi 状态评估最终旁路决策。
@@ -304,5 +412,54 @@ NetworkCapabilities: [ TransportInfo: <SSID: <unknown ssid>, BSSID: 02:00:00:00:
             evaluate_network_policy(&cfg, &wifi),
             BypassDecision::BypassByStopCore
         );
+    }
+
+    #[test]
+    fn parse_cmd_wifi_status_prefers_primary_over_secondary_scan_and_softap() {
+        let multi_role = r#"
+Wifi is enabled
+==== ClientModeManager instance: ConcreteClientModeManager{id=1 iface=wlan1 role=ROLE_CLIENT_SCAN_ONLY} ====
+Wifi is not connected
+WifiInfo: SSID: <unknown ssid>, BSSID: 02:00:00:00:00:00, Supplicant state: DISCONNECTED
+==== ClientModeManager instance: ConcreteClientModeManager{id=2 iface=wlan0 role=ROLE_CLIENT_PRIMARY} ====
+Wifi is connected to "Home-Main"
+WifiInfo: SSID: "Home-Main", BSSID: aa:bb:cc:dd:ee:01, Supplicant state: COMPLETED
+==== ClientModeManager instance: ConcreteClientModeManager{id=3 iface=wlan1 role=ROLE_CLIENT_SECONDARY_LONG_LIVED} ====
+Wifi is connected to "Guest-Aux"
+WifiInfo: SSID: "Guest-Aux", BSSID: 11:22:33:44:55:66, Supplicant state: COMPLETED
+==== SoftApManager instance: SoftApManager{iface=wlan2 role=ROLE_SOFTAP_TETHERED} ====
+Wifi is not connected
+"#;
+        let snap = parse_cmd_wifi_status(multi_role);
+        assert!(snap.connected);
+        assert_eq!(snap.ssid.as_deref(), Some("Home-Main"));
+        assert_eq!(snap.bssid.as_deref(), Some("aa:bb:cc:dd:ee:01"));
+
+        // 主接口未连接时，不应被辅接口误判为已连接主 Wi-Fi
+        let primary_disconnected = r#"
+==== ClientModeManager instance: ConcreteClientModeManager{id=2 iface=wlan0 role=ROLE_CLIENT_PRIMARY} ====
+Wifi is not connected
+==== ClientModeManager instance: ConcreteClientModeManager{id=3 iface=wlan1 role=ROLE_CLIENT_SECONDARY_TRANSIENT} ====
+Wifi is connected to "Temp-Aux"
+WifiInfo: SSID: "Temp-Aux", BSSID: 11:22:33:44:55:66, Supplicant state: COMPLETED
+"#;
+        let disconnected = parse_cmd_wifi_status(primary_disconnected);
+        assert!(!disconnected.connected);
+        assert_eq!(disconnected.ssid, None);
+    }
+
+    #[test]
+    fn parse_dumpsys_wifi_prefers_first_completed_with_valid_identity() {
+        let dumpsys = r#"
+ActiveModeWarden:
+  mWifiInfo SSID: <unknown ssid>, BSSID: 02:00:00:00:00:00, MAC: 02:00:00:00:00:00, Supplicant state: DISCONNECTED
+  mWifiInfo SSID: <unknown ssid>, BSSID: 02:00:00:00:00:00, Supplicant state: COMPLETED
+  mWifiInfo SSID: "Office-5G", BSSID: de:ad:be:ef:00:01, Supplicant state: COMPLETED
+  mWifiInfo SSID: "Backup-2G", BSSID: de:ad:be:ef:00:02, Supplicant state: COMPLETED
+"#;
+        let snap = parse_dumpsys_wifi(dumpsys);
+        assert!(snap.connected);
+        assert_eq!(snap.ssid.as_deref(), Some("Office-5G"));
+        assert_eq!(snap.bssid.as_deref(), Some("de:ad:be:ef:00:01"));
     }
 }

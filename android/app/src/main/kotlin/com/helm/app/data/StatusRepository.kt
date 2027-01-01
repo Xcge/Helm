@@ -38,7 +38,7 @@ class StatusRepository(
             rpcClient.tryUpgradeToPrimary()
         }
         val conn = rpcClient.ensureConnected()
-        runCatching {
+        runSuspendCatching {
             rpcClient.subscribeEvents(
                 topics = listOf(
                     "core.state",
@@ -189,7 +189,7 @@ class StatusRepository(
             ),
         )
         if (!enabled) {
-            runCatching { rpcClient.firewallAction("bypass_disable") }
+            runSuspendCatching { rpcClient.firewallAction("bypass_disable") }
         }
         return rpcClient.getStatus()
     }

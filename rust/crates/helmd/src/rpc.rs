@@ -1,6 +1,6 @@
 //! `helmd` 共享运行状态与全量 IPC（UDS / `rpc-stdio`）请求分发器。
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -20,8 +20,9 @@ use helm_config::{
     PERMANENT_DIRECT_PROVIDER, PERMANENT_PROXY_PROVIDER,
 };
 use helm_net::{
-    discover_active_users, parse_block_list, read_neighbors, AndroidSysOps, FirewallEngine,
-    FirewallRuntimeContext, IptablesRestoreBackend, PackageUidCache, SysNetOps,
+    discover_active_users, parse_block_list, read_neighbors, AndroidSysOps, EnableOutcome,
+    FirewallEngine, FirewallRuntimeContext, IptablesRestoreBackend, NetError, PackageUidCache,
+    SysNetOps,
 };
 use helm_proc::{
     core_bin_path, is_executable_file, MihomoApiClient, MihomoCore, MihomoValidator,
@@ -37,10 +38,10 @@ use helm_proto::{
     DynamicRuleApplyResult, DynamicRuleListResult, DynamicRuleMatchType, DynamicRulePromoteParams,
     DynamicRulePromoteResult, DynamicRuleRecord, DynamicRuleResetParams, DynamicRuleResetResult,
     DynamicRuleUndoParams, DynamicRuleUndoResult, Event, FirewallCheckResult, FirewallPhase,
-    FirewallRepairResult, HelloParams, HelloResult, LogChannel, LogTailChannel, LogsTailParams,
-    LogsTailResult, MihomoProxyHttpParams, MihomoProxyWsParams, MihomoProxyWsStopParams,
-    NetworkNeighborsResult, Request, Response, RpcError, RpcErrorCode, ServerMessage,
-    SetBlockListParams, SetProxyFilterParams, StatusSnapshot, SubscribeEventsParams,
+    FirewallRepairResult, GateState, HelloParams, HelloResult, LogChannel, LogTailChannel,
+    LogsTailParams, LogsTailResult, MihomoProxyHttpParams, MihomoProxyWsParams,
+    MihomoProxyWsStopParams, NetworkNeighborsResult, Request, Response, RpcError, RpcErrorCode,
+    ServerMessage, SetBlockListParams, SetProxyFilterParams, StatusSnapshot, SubscribeEventsParams,
     WifiStatusResult, PROTO_VERSION,
 };
 use helm_watch::probe_wifi_status;
@@ -74,7 +75,7 @@ const MAX_LOG_TAIL_LINES: usize = 2000;
 const MAX_LOG_TAIL_BYTES: u64 = 512 * 1024;
 const WRITER_CHANNEL_CAPACITY: usize = 256;
 const MAX_INFLIGHT_PROXY_HTTP: usize = 6;
-const LONG_PROXY_HTTP_TIMEOUT_SECS: u64 = 12;
+const LONG_PROXY_HTTP_TIMEOUT_SECS: u64 = 30;
 
 fn is_long_mihomo_http_path(path: &str) -> bool {
     path.contains("/delay") || path.contains("/providers/")
@@ -462,6 +463,20 @@ impl DaemonState {
         }
     }
 
+    /// 重建防火墙并保留重建前的 `Disarmed` 门控状态与 `wifi_bypassed` 旁路状态。
+    pub(crate) fn rebuild_firewall_preserving_gate_and_bypass(
+        &mut self,
+    ) -> Result<EnableOutcome, NetError> {
+        let ctx = self.build_runtime_ctx();
+        let cfg = self.config.clone();
+        rebuild_firewall_preserving_gate_and_bypass_with(
+            &mut self.firewall,
+            &mut self.wifi_bypassed,
+            &cfg,
+            &ctx,
+        )
+    }
+
     /// 幂等确保 `clash/config.yaml` 已挂载 `动态直连/动态代理/永久直连/永久代理` rule-providers 与 rules。
     fn ensure_permanent_rules_in_config(&mut self) -> Result<bool, String> {
         let _ = self.dynamic_rule_store().ensure_rule_files_exist();
@@ -644,6 +659,72 @@ impl DaemonState {
     }
 }
 
+/// 供 `rebuild_firewall_preserving_gate_and_bypass_with` 复用的最小防火墙抽象（便于单测无外部依赖验证状态保留）。
+trait FirewallRebuildTarget {
+    fn gate_state(&self) -> GateState;
+    fn enable_rules(
+        &mut self,
+        cfg: &HelmdConfig,
+        ctx: &FirewallRuntimeContext,
+    ) -> Result<EnableOutcome, NetError>;
+    fn disarm_gate(&mut self) -> Result<(), NetError>;
+    fn enable_wifi_bypass(&mut self) -> Result<(), NetError>;
+}
+
+impl<B: helm_net::FirewallBackend, S: SysNetOps> FirewallRebuildTarget for FirewallEngine<B, S> {
+    fn gate_state(&self) -> GateState {
+        FirewallEngine::gate_state(self)
+    }
+
+    fn enable_rules(
+        &mut self,
+        cfg: &HelmdConfig,
+        ctx: &FirewallRuntimeContext,
+    ) -> Result<EnableOutcome, NetError> {
+        FirewallEngine::enable(self, cfg, ctx)
+    }
+
+    fn disarm_gate(&mut self) -> Result<(), NetError> {
+        FirewallEngine::disarm(self)
+    }
+
+    fn enable_wifi_bypass(&mut self) -> Result<(), NetError> {
+        FirewallEngine::bypass_enable(self)
+    }
+}
+
+/// 重建防火墙并保留重建前的 `Disarmed` 门控状态与 `wifi_bypassed` 旁路状态。
+fn rebuild_firewall_preserving_gate_and_bypass_with<T: FirewallRebuildTarget>(
+    firewall: &mut T,
+    wifi_bypassed: &mut bool,
+    cfg: &HelmdConfig,
+    ctx: &FirewallRuntimeContext,
+) -> Result<EnableOutcome, NetError> {
+    let was_disarmed = firewall.gate_state() == GateState::Disarmed;
+    let was_wifi_bypassed = *wifi_bypassed;
+    let mut out = firewall.enable_rules(cfg, ctx)?;
+    if was_disarmed && firewall.gate_state() == GateState::Armed {
+        match firewall.disarm_gate() {
+            Ok(()) => {
+                out.gate_state = firewall.gate_state();
+            }
+            Err(e) => {
+                out.warnings
+                    .push(format!("重建防火墙后恢复暂停直连（Disarmed）状态失败：{e}"));
+            }
+        }
+    }
+    if was_wifi_bypassed {
+        if let Err(e) = firewall.enable_wifi_bypass() {
+            *wifi_bypassed = false;
+            out.warnings.push(format!(
+                "重建防火墙后恢复 Wi-Fi 旁路失败，已同步复位状态：{e}"
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// 连接入口前置鉴权：在分配 writer 线程或读取对端任意字节前核验 `SO_PEERCRED` + 白名单包名/证书。
 pub fn authorize_peer_connection(
     state: &Arc<Mutex<DaemonState>>,
@@ -656,6 +737,8 @@ pub fn authorize_peer_connection(
     let st = &mut *guard;
     authorize_peer(peer, &st.config.ipc, &st.pkg_cache, &mut st.cert_cache)
 }
+
+type WsStopRegistry = Arc<Mutex<VecDeque<(String, Arc<AtomicBool>)>>>;
 
 /// 在同步读写流（UDS 或 stdio）上运行完整帧会话循环，支持单连接并发实时事件推送、WS 转发与锁外长耗时 I/O。
 pub fn serve_stream<R: Read, W: Write + Send + 'static>(
@@ -678,7 +761,7 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
         }
     });
 
-    let mut ws_stops: BTreeMap<String, Arc<AtomicBool>> = BTreeMap::new();
+    let ws_stops: WsStopRegistry = Arc::new(Mutex::new(VecDeque::new()));
     let mut is_subscribed = false;
     let inflight_http = Arc::new(AtomicUsize::new(0));
 
@@ -693,10 +776,8 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
                 ) =>
             {
                 // 存在活跃事件订阅、WS 流或在途并发测速时保持长连接；纯空闲未订阅连接超时断开释放线程
-                if is_subscribed
-                    || !ws_stops.is_empty()
-                    || inflight_http.load(Ordering::Acquire) > 0
-                {
+                let has_active_ws = ws_stops.lock().map(|g| !g.is_empty()).unwrap_or(false);
+                if is_subscribed || has_active_ws || inflight_http.load(Ordering::Acquire) > 0 {
                     continue;
                 }
                 break;
@@ -773,14 +854,22 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
                 interval_ms,
                 ws,
             } => {
-                // 限制单连接活跃 WS 流数量（上限 8），超限时淘汰最早流防止线程膨胀
-                while ws_stops.len() >= 8 {
-                    if let Some((_, oldest_stop)) = ws_stops.pop_first() {
-                        oldest_stop.store(true, Ordering::Relaxed);
-                    }
-                }
                 let stop_flag = Arc::new(AtomicBool::new(false));
-                ws_stops.insert(stream_id.clone(), Arc::clone(&stop_flag));
+                if let Ok(mut stops) = ws_stops.lock() {
+                    // 若存在同 stream_id 旧条目先停用移除
+                    if let Some(pos) = stops.iter().position(|(id, _)| id == &stream_id) {
+                        if let Some((_, old_flag)) = stops.remove(pos) {
+                            old_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    // 保序限制单连接活跃 WS 流数量（上限 8），超限时淘汰最早插入的流防止线程膨胀
+                    while stops.len() >= 8 {
+                        if let Some((_, oldest_stop)) = stops.pop_front() {
+                            oldest_stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    stops.push_back((stream_id.clone(), Arc::clone(&stop_flag)));
+                }
                 spawn_ws_forwarder(
                     stream_id,
                     path,
@@ -788,11 +877,16 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
                     ws,
                     writer_tx.clone(),
                     stop_flag,
+                    Arc::clone(&ws_stops),
                 );
             }
             DispatchSideEffect::StopMihomoWs { stream_id } => {
-                if let Some(flag) = ws_stops.remove(&stream_id) {
-                    flag.store(true, Ordering::Relaxed);
+                if let Ok(mut stops) = ws_stops.lock() {
+                    if let Some(pos) = stops.iter().position(|(id, _)| id == &stream_id) {
+                        if let Some((_, flag)) = stops.remove(pos) {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -802,8 +896,10 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     if let Ok(mut g) = state.lock() {
         g.unregister_subscriber(conn_id);
     }
-    for (_, flag) in ws_stops {
-        flag.store(true, Ordering::Relaxed);
+    if let Ok(mut stops) = ws_stops.lock() {
+        for (_, flag) in stops.drain(..) {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
     drop(writer_tx);
     let _ = writer_handle.join();
@@ -816,6 +912,7 @@ fn spawn_ws_forwarder(
     mut ws: MihomoWsStream,
     writer_tx: SyncSender<ServerMessage>,
     stop_flag: Arc<AtomicBool>,
+    ws_stops: WsStopRegistry,
 ) {
     let min_interval = interval_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
     let _ = ws.set_read_timeout(Some(Duration::from_millis(500)));
@@ -847,6 +944,15 @@ fn spawn_ws_forwarder(
                 }
                 Ok(WsFrame::Timeout) => {}
                 Ok(WsFrame::Closed) | Err(_) => break,
+            }
+        }
+        // 线程自然退出或出错退出时同步摘除自身的死条目，防止占用并发上限并阻断空闲连接回收
+        if let Ok(mut stops) = ws_stops.lock() {
+            if let Some(pos) = stops
+                .iter()
+                .position(|(id, flag)| id == &stream_id && Arc::ptr_eq(flag, &stop_flag))
+            {
+                stops.remove(pos);
             }
         }
     });
@@ -1058,6 +1164,16 @@ fn dispatch_request_unlocked_aware(
         }
         "core.engines" => handle_core_engines_unlocked(state, peer, req.id),
         "core.switch" => handle_core_switch_unlocked(state, peer, req.id, req.params),
+        "rules.dynamic_apply" => {
+            handle_rules_dynamic_apply_unlocked(state, peer, req.id, req.params)
+        }
+        "rules.dynamic_undo" => handle_rules_dynamic_undo_unlocked(state, peer, req.id, req.params),
+        "rules.dynamic_reset" => {
+            handle_rules_dynamic_reset_unlocked(state, peer, req.id, req.params)
+        }
+        "rules.dynamic_promote" => {
+            handle_rules_dynamic_promote_unlocked(state, peer, req.id, req.params)
+        }
         _ => {
             let mut guard = match state.lock() {
                 Ok(g) => g,
@@ -1111,6 +1227,30 @@ pub fn dispatch_request(
     }
 
     let id = req.id;
+    let is_switch_mutating_method = matches!(
+        req.method.as_str(),
+        "service.start"
+            | "service.stop"
+            | "service.restart"
+            | "firewall.enable"
+            | "firewall.renew"
+            | "firewall.disable"
+            | "firewall.repair"
+            | "config.tx_apply"
+            | "config.rollback"
+            | "config.sub_set"
+            | "apps.set_proxy_filter"
+            | "apps.set_block_list"
+    );
+    if state.switch_in_progress && is_switch_mutating_method {
+        return (
+            Response::err(
+                id,
+                RpcError::new(RpcErrorCode::ELockBusy, "双核切换正在进行中，请稍后重试"),
+            ),
+            DispatchSideEffect::None,
+        );
+    }
     match req.method.as_str() {
         "hello" => {
             let _params: Option<HelloParams> =
@@ -1234,6 +1374,7 @@ pub fn dispatch_request(
             ),
         },
         "firewall.enable" | "firewall.renew" => {
+            let is_renew = req.method == "firewall.renew";
             let tun_changed = match state.sync_core_tun_for_firewall() {
                 Ok(changed) => changed,
                 Err(err) => {
@@ -1249,9 +1390,15 @@ pub fn dispatch_request(
                     );
                 }
             };
-            let ctx = state.build_runtime_ctx();
-            let cfg = state.config.clone();
-            match state.firewall.enable(&cfg, &ctx) {
+            let enable_res = if is_renew {
+                state.rebuild_firewall_preserving_gate_and_bypass()
+            } else {
+                let ctx = state.build_runtime_ctx();
+                let cfg = state.config.clone();
+                state.firewall.enable(&cfg, &ctx)
+            };
+            let mode_str = state.config.proxy.mode.as_str();
+            match enable_res {
                 Ok(out) => {
                     state.emit_firewall_phase();
                     for warn in &out.warnings {
@@ -1263,7 +1410,7 @@ pub fn dispatch_request(
                         format!(
                             "防火墙已启用 method={} mode={}",
                             out.effective_method.as_str(),
-                            cfg.proxy.mode.as_str()
+                            mode_str
                         ),
                     );
                     (
@@ -1583,8 +1730,15 @@ fn handle_logs_tail(
     let (lines, truncated) = match p.channel {
         LogTailChannel::Helmd => {
             if let Some(log) = &state.log {
-                match log.tail_lines(limit) {
-                    Ok(v) => (v, false),
+                match log.tail_lines(limit.saturating_add(1)) {
+                    Ok(mut v) => {
+                        let truncated = v.len() > limit;
+                        if truncated {
+                            let drop_n = v.len() - limit;
+                            v.drain(..drop_n);
+                        }
+                        (v, truncated)
+                    }
                     Err(e) => {
                         return (
                             Response::err(
@@ -1958,17 +2112,8 @@ fn apply_config_tx(
     let core_was_healthy = p.target == ConfigTarget::Clash && state.core.is_healthy();
     if p.target == ConfigTarget::Helmd {
         if let Ok((next_cfg, _)) = HelmdConfig::from_toml_str(&effective_content) {
-            if next_cfg.core.engine == CoreEngine::Meow && config_requires_tun(&next_cfg) {
-                return (
-                    Response::err(
-                        id,
-                        RpcError::new(
-                            RpcErrorCode::EConfigValidationFailed,
-                            MEOW_TUN_UNSUPPORTED_MSG,
-                        ),
-                    ),
-                    DispatchSideEffect::None,
-                );
+            if let Err(err) = validate_helmd_runtime_guards(state, &next_cfg) {
+                return (Response::err(id, err), DispatchSideEffect::None);
             }
         }
     }
@@ -2077,6 +2222,30 @@ fn apply_config_tx(
     }
 }
 
+fn validate_helmd_runtime_guards(
+    state: &DaemonState,
+    next_cfg: &HelmdConfig,
+) -> Result<(), RpcError> {
+    if next_cfg.core.engine == CoreEngine::Meow && config_requires_tun(next_cfg) {
+        return Err(RpcError::new(
+            RpcErrorCode::EConfigValidationFailed,
+            MEOW_TUN_UNSUPPORTED_MSG,
+        ));
+    }
+    let core_active = state.desired_running || state.core.status().state == CoreState::Running;
+    if core_active && next_cfg.core.engine != state.config.core.engine {
+        return Err(RpcError::new(
+            RpcErrorCode::EConfigValidationFailed,
+            format!(
+                "核心运行期间禁止通过配置文件静默变更 core.engine（{} -> {}），请使用 core.switch 执行双核热切换",
+                state.config.core.engine.as_str(),
+                next_cfg.core.engine.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn handle_config_rollback(
     state: &mut DaemonState,
     id: u64,
@@ -2087,6 +2256,33 @@ fn handle_config_rollback(
         Err(err) => return (Response::err(id, err), DispatchSideEffect::None),
     };
     let tx = state.tx_manager_for(p.target);
+    if p.target == ConfigTarget::Helmd {
+        let target_snap_id = match p.snapshot_id.as_deref() {
+            Some(sid)
+                if !sid.is_empty()
+                    && sid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+            {
+                Some(sid.to_string())
+            }
+            Some(_) => None,
+            None => tx
+                .list_snapshots()
+                .ok()
+                .and_then(|list| list.into_iter().next().map(|m| m.snapshot_id)),
+        };
+        if let Some(sid) = target_snap_id {
+            let snap_path = tx.snapshot_dir().join(format!("{sid}.bak"));
+            if let Ok(raw) = fs::read_to_string(&snap_path) {
+                if let Ok((next_cfg, _)) = HelmdConfig::from_toml_str(&raw) {
+                    if let Err(err) = validate_helmd_runtime_guards(state, &next_cfg) {
+                        return (Response::err(id, err), DispatchSideEffect::None);
+                    }
+                }
+            }
+        }
+    }
     match tx.rollback(p.snapshot_id.as_deref()) {
         Ok(rb) => {
             match p.target {
@@ -2259,6 +2455,10 @@ fn handle_apps_set_proxy_filter(
     next_cfg.proxy.user_packages_list = p.user_packages_list;
     next_cfg.proxy.gid_list = p.gid_list;
 
+    if let Err(err) = validate_helmd_runtime_guards(state, &next_cfg) {
+        return (Response::err(id, err), DispatchSideEffect::None);
+    }
+
     let rendered = match next_cfg.to_toml_string() {
         Ok(t) => t,
         Err(e) => {
@@ -2269,6 +2469,7 @@ fn handle_apps_set_proxy_filter(
         }
     };
 
+    let prev_cfg = state.config.clone();
     let tx = state.tx_manager_for(ConfigTarget::Helmd);
     match tx.apply(
         &rendered,
@@ -2278,27 +2479,65 @@ fn handle_apps_set_proxy_filter(
             ..Default::default()
         },
     ) {
-        Ok(_) => {
+        Ok(apply_res) => {
+            state.core.update_config(next_cfg.clone());
             state.config = next_cfg;
             let mut applied = false;
             if p.apply_now && state.firewall.phase() == FirewallPhase::Ready {
-                let ctx = state.build_runtime_ctx();
-                let cfg = state.config.clone();
-                if let Err(e) = state.firewall.enable(&cfg, &ctx) {
-                    state.emit_firewall_phase();
-                    return (
-                        Response::err(
-                            id,
-                            RpcError::new(
-                                RpcErrorCode::EFirewallFailed,
-                                format!("分流名单已写入，但重建防火墙规则失败：{e}"),
+                let tun_changed = match state.sync_core_tun_for_firewall() {
+                    Ok(changed) => changed,
+                    Err(err) => {
+                        if let Some(ref snap_id) = apply_res.backup_snapshot_id {
+                            let _ = tx.rollback(Some(snap_id));
+                        }
+                        state.core.update_config(prev_cfg.clone());
+                        state.config = prev_cfg;
+                        state.record_log(
+                            LogChannel::Firewall,
+                            "ERROR",
+                            format!("更新分流名单联动核心 TUN 失败（已回滚）：{err}"),
+                        );
+                        state.emit_firewall_phase();
+                        return (
+                            Response::err(
+                                id,
+                                RpcError::new(
+                                    RpcErrorCode::EFirewallFailed,
+                                    format!("分流名单联动核心 TUN 失败（已回滚）：{err}"),
+                                ),
                             ),
-                        ),
-                        DispatchSideEffect::None,
-                    );
+                            DispatchSideEffect::None,
+                        );
+                    }
+                };
+                match state.rebuild_firewall_preserving_gate_and_bypass() {
+                    Ok(out) => {
+                        for warn in &out.warnings {
+                            state.record_log(LogChannel::Firewall, "WARN", warn.clone());
+                        }
+                        state.emit_firewall_phase();
+                        applied = true;
+                    }
+                    Err(e) => {
+                        state.rollback_clash_tun_on_failure(tun_changed, None);
+                        if let Some(ref snap_id) = apply_res.backup_snapshot_id {
+                            let _ = tx.rollback(Some(snap_id));
+                        }
+                        state.core.update_config(prev_cfg.clone());
+                        state.config = prev_cfg;
+                        state.emit_firewall_phase();
+                        return (
+                            Response::err(
+                                id,
+                                RpcError::new(
+                                    RpcErrorCode::EFirewallFailed,
+                                    format!("分流名单重建防火墙规则失败（已回滚）：{e}"),
+                                ),
+                            ),
+                            DispatchSideEffect::None,
+                        );
+                    }
                 }
-                state.emit_firewall_phase();
-                applied = true;
             }
             (
                 Response::ok(id, json!({ "updated": true, "applied": applied })),
@@ -2340,23 +2579,28 @@ fn handle_apps_set_block_list(
         Ok(res) => {
             let mut applied = false;
             if p.apply_now && state.firewall.phase() == FirewallPhase::Ready {
-                let ctx = state.build_runtime_ctx();
-                let cfg = state.config.clone();
-                if let Err(e) = state.firewall.enable(&cfg, &ctx) {
-                    state.emit_firewall_phase();
-                    return (
-                        Response::err(
-                            id,
-                            RpcError::new(
-                                RpcErrorCode::EFirewallFailed,
-                                format!("断网名单已写入，但重建防火墙规则失败：{e}"),
+                match state.rebuild_firewall_preserving_gate_and_bypass() {
+                    Ok(out) => {
+                        for warn in &out.warnings {
+                            state.record_log(LogChannel::Firewall, "WARN", warn.clone());
+                        }
+                        state.emit_firewall_phase();
+                        applied = true;
+                    }
+                    Err(e) => {
+                        state.emit_firewall_phase();
+                        return (
+                            Response::err(
+                                id,
+                                RpcError::new(
+                                    RpcErrorCode::EFirewallFailed,
+                                    format!("断网名单已写入，但重建防火墙规则失败：{e}"),
+                                ),
                             ),
-                        ),
-                        DispatchSideEffect::None,
-                    );
+                            DispatchSideEffect::None,
+                        );
+                    }
                 }
-                state.emit_firewall_phase();
-                applied = true;
             }
             (
                 Response::ok(
@@ -2408,6 +2652,7 @@ fn handle_rules_dynamic_apply(
         Ok(p) => p,
         Err(err) => return (Response::err(id, err), DispatchSideEffect::None),
     };
+    let _ = state.ensure_permanent_rules_in_config();
     let store = state.dynamic_rule_store();
     let req = DynamicApplyRequest {
         match_type: proto_to_match_type(p.match_type),
@@ -2636,6 +2881,391 @@ fn handle_rules_dynamic_promote(
     )
 }
 
+fn handle_rules_dynamic_apply_unlocked(
+    state: &Arc<Mutex<DaemonState>>,
+    peer: &PeerIdentity,
+    id: u64,
+    params: Option<Value>,
+) -> (Response, DispatchSideEffect) {
+    let p: DynamicRuleApplyParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(err) => return (Response::err(id, err), DispatchSideEffect::None),
+    };
+    let (entry, api) = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let st = &mut *guard;
+        if let Err(reason) = authorize_peer(peer, &st.config.ipc, &st.pkg_cache, &mut st.cert_cache)
+        {
+            return (
+                Response::err(id, RpcError::new(RpcErrorCode::EUnauthorized, reason)),
+                DispatchSideEffect::None,
+            );
+        }
+        let _ = st.ensure_permanent_rules_in_config();
+        let store = st.dynamic_rule_store();
+        let req = DynamicApplyRequest {
+            match_type: proto_to_match_type(p.match_type),
+            target: p.target,
+            action: proto_to_action(p.action),
+            source_label: p.source_label,
+            prev_action: p.prev_action,
+            prev_rule: p.prev_rule,
+        };
+        let entry = match store.apply(req) {
+            Ok(e) => e,
+            Err(helm_config::DynamicRuleError::InvalidTarget(msg)) => {
+                return (
+                    Response::err(id, RpcError::new(RpcErrorCode::EInvalidParam, msg)),
+                    DispatchSideEffect::None,
+                );
+            }
+            Err(e) => {
+                return (
+                    Response::err(id, RpcError::new(RpcErrorCode::EInternal, e.to_string())),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let api = st.core.api_client().with_timeout(Duration::from_secs(3));
+        (entry, api)
+    };
+
+    let targets = [(entry.match_type, entry.target.clone())];
+    let (reloaded, closed_conns) = reload_dynamic_rules_and_close_conns_unlocked(
+        &api,
+        || {
+            state
+                .lock()
+                .ok()
+                .and_then(|st| st.core.prepare_effective_config().ok())
+        },
+        &targets,
+        p.close_matching_conns,
+        false,
+    );
+
+    if let Ok(mut st) = state.lock() {
+        st.record_log(
+            LogChannel::Helmd,
+            "INFO",
+            format!(
+                "动态规则已生效：{} ({:?}, reloaded={}, closed_conns={})",
+                entry.rule_line, entry.new_action, reloaded, closed_conns
+            ),
+        );
+    }
+
+    (
+        ok_json(
+            id,
+            DynamicRuleApplyResult {
+                record: audit_to_proto(entry),
+                reloaded,
+                closed_conns,
+            },
+        ),
+        DispatchSideEffect::None,
+    )
+}
+
+fn handle_rules_dynamic_undo_unlocked(
+    state: &Arc<Mutex<DaemonState>>,
+    peer: &PeerIdentity,
+    id: u64,
+    params: Option<Value>,
+) -> (Response, DispatchSideEffect) {
+    let p: DynamicRuleUndoParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(err) => return (Response::err(id, err), DispatchSideEffect::None),
+    };
+    let (undone, api) = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let st = &mut *guard;
+        if let Err(reason) = authorize_peer(peer, &st.config.ipc, &st.pkg_cache, &mut st.cert_cache)
+        {
+            return (
+                Response::err(id, RpcError::new(RpcErrorCode::EUnauthorized, reason)),
+                DispatchSideEffect::None,
+            );
+        }
+        let store = st.dynamic_rule_store();
+        let undone = match store.undo(&p.record_id) {
+            Ok(u) => u.undone,
+            Err(helm_config::DynamicRuleError::NotFound(msg)) => {
+                return (
+                    Response::err(id, RpcError::new(RpcErrorCode::EInvalidParam, msg)),
+                    DispatchSideEffect::None,
+                );
+            }
+            Err(e) => {
+                return (
+                    Response::err(id, RpcError::new(RpcErrorCode::EInternal, e.to_string())),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let api = st.core.api_client().with_timeout(Duration::from_secs(3));
+        (undone, api)
+    };
+
+    let targets = [(undone.match_type, undone.target.clone())];
+    let (reloaded, closed_conns) = reload_dynamic_rules_and_close_conns_unlocked(
+        &api,
+        || {
+            state
+                .lock()
+                .ok()
+                .and_then(|st| st.core.prepare_effective_config().ok())
+        },
+        &targets,
+        p.close_matching_conns,
+        false,
+    );
+
+    if let Ok(mut st) = state.lock() {
+        st.record_log(
+            LogChannel::Helmd,
+            "INFO",
+            format!(
+                "动态规则已撤销：{} (reloaded={}, closed_conns={})",
+                undone.rule_line, reloaded, closed_conns
+            ),
+        );
+    }
+
+    (
+        ok_json(
+            id,
+            DynamicRuleUndoResult {
+                undone_id: undone.id,
+                reloaded,
+                closed_conns,
+            },
+        ),
+        DispatchSideEffect::None,
+    )
+}
+
+fn handle_rules_dynamic_reset_unlocked(
+    state: &Arc<Mutex<DaemonState>>,
+    peer: &PeerIdentity,
+    id: u64,
+    params: Option<Value>,
+) -> (Response, DispatchSideEffect) {
+    let p: DynamicRuleResetParams = match params {
+        Some(v) => match serde_json::from_value(v) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(RpcErrorCode::EInvalidParam, format!("参数解析失败：{e}")),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        },
+        None => DynamicRuleResetParams::default(),
+    };
+
+    let (outcome, api) = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let st = &mut *guard;
+        if let Err(reason) = authorize_peer(peer, &st.config.ipc, &st.pkg_cache, &mut st.cert_cache)
+        {
+            return (
+                Response::err(id, RpcError::new(RpcErrorCode::EUnauthorized, reason)),
+                DispatchSideEffect::None,
+            );
+        }
+        let store = st.dynamic_rule_store();
+        let outcome = match store.reset() {
+            Ok(o) => o,
+            Err(e) => {
+                return (
+                    Response::err(id, RpcError::new(RpcErrorCode::EInternal, e.to_string())),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let api = st.core.api_client().with_timeout(Duration::from_secs(3));
+        (outcome, api)
+    };
+
+    let targets: Vec<(DynamicMatchType, String)> = outcome
+        .cleared_entries
+        .into_iter()
+        .map(|e| (e.match_type, e.target))
+        .collect();
+    let (reloaded, closed_conns) = reload_dynamic_rules_and_close_conns_unlocked(
+        &api,
+        || {
+            state
+                .lock()
+                .ok()
+                .and_then(|st| st.core.prepare_effective_config().ok())
+        },
+        &targets,
+        p.close_matching_conns,
+        false,
+    );
+
+    if let Ok(mut st) = state.lock() {
+        st.record_log(
+            LogChannel::Helmd,
+            "INFO",
+            format!(
+                "动态规则已一键恢复（清除 {} 条, reloaded={}, closed_conns={}）",
+                outcome.cleared_count, reloaded, closed_conns
+            ),
+        );
+    }
+
+    (
+        ok_json(
+            id,
+            DynamicRuleResetResult {
+                cleared_count: outcome.cleared_count,
+                reloaded,
+                closed_conns,
+            },
+        ),
+        DispatchSideEffect::None,
+    )
+}
+
+fn handle_rules_dynamic_promote_unlocked(
+    state: &Arc<Mutex<DaemonState>>,
+    peer: &PeerIdentity,
+    id: u64,
+    params: Option<Value>,
+) -> (Response, DispatchSideEffect) {
+    let p: DynamicRulePromoteParams = match parse_params(params) {
+        Ok(p) => p,
+        Err(err) => return (Response::err(id, err), DispatchSideEffect::None),
+    };
+
+    let (outcome, api) = {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let st = &mut *guard;
+        if let Err(reason) = authorize_peer(peer, &st.config.ipc, &st.pkg_cache, &mut st.cert_cache)
+        {
+            return (
+                Response::err(id, RpcError::new(RpcErrorCode::EUnauthorized, reason)),
+                DispatchSideEffect::None,
+            );
+        }
+        if let Err(err) = st.ensure_permanent_rules_in_config() {
+            return (
+                Response::err(id, RpcError::new(RpcErrorCode::EInternal, err)),
+                DispatchSideEffect::None,
+            );
+        }
+        let store = st.dynamic_rule_store();
+        let outcome = match store.promote_to_permanent(&p.record_id) {
+            Ok(o) => o,
+            Err(helm_config::DynamicRuleError::NotFound(msg)) => {
+                return (
+                    Response::err(id, RpcError::new(RpcErrorCode::EInvalidParam, msg)),
+                    DispatchSideEffect::None,
+                );
+            }
+            Err(e) => {
+                return (
+                    Response::err(id, RpcError::new(RpcErrorCode::EInternal, e.to_string())),
+                    DispatchSideEffect::None,
+                );
+            }
+        };
+        let api = st.core.api_client().with_timeout(Duration::from_secs(3));
+        (outcome, api)
+    };
+
+    let targets = [(outcome.record.match_type, outcome.record.target.clone())];
+    let (reloaded, closed_conns) = reload_dynamic_rules_and_close_conns_unlocked(
+        &api,
+        || {
+            state
+                .lock()
+                .ok()
+                .and_then(|st| st.core.prepare_effective_config().ok())
+        },
+        &targets,
+        p.close_matching_conns,
+        true,
+    );
+
+    if let Ok(mut st) = state.lock() {
+        st.record_log(
+            LogChannel::Helmd,
+            "INFO",
+            format!(
+                "临时变更已永久保存：{} -> {} (reloaded={}, closed_conns={})",
+                outcome.record.rule_line, outcome.target_file, reloaded, closed_conns
+            ),
+        );
+    }
+
+    (
+        ok_json(
+            id,
+            DynamicRulePromoteResult {
+                promoted_id: outcome.record.id,
+                rule_line: outcome.record.rule_line,
+                action: action_to_proto(outcome.record.new_action),
+                target_file: outcome.target_file,
+                reloaded,
+                closed_conns,
+            },
+        ),
+        DispatchSideEffect::None,
+    )
+}
+
 /// 刷新 Mihomo 动态/永久规则集（优先局部 `PUT /providers/rules/...`，失败降级轻量重载配置）并精准断开匹配旧连接。
 fn reload_dynamic_rules_and_close_conns(
     state: &DaemonState,
@@ -2644,6 +3274,22 @@ fn reload_dynamic_rules_and_close_conns(
     include_permanent: bool,
 ) -> (bool, u32) {
     let api = state.core.api_client().with_timeout(Duration::from_secs(3));
+    reload_dynamic_rules_and_close_conns_unlocked(
+        &api,
+        || state.core.prepare_effective_config().ok(),
+        targets,
+        close_matching_conns,
+        include_permanent,
+    )
+}
+
+fn reload_dynamic_rules_and_close_conns_unlocked(
+    api: &MihomoApiClient,
+    fallback_effective_cfg: impl FnOnce() -> Option<PathBuf>,
+    targets: &[(DynamicMatchType, String)],
+    close_matching_conns: bool,
+    include_permanent: bool,
+) -> (bool, u32) {
     if api.get_version().is_err() {
         return (false, 0);
     }
@@ -2659,10 +3305,7 @@ fn reload_dynamic_rules_and_close_conns(
     let reloaded = if direct_ok && proxy_ok && perm_ok {
         true
     } else {
-        state
-            .core
-            .prepare_effective_config()
-            .ok()
+        fallback_effective_cfg()
             .is_some_and(|p| api.reload_config(&p.to_string_lossy(), true).is_ok())
     };
 
@@ -3197,7 +3840,7 @@ fn handle_core_switch_unlocked(
         .with_timeout(Duration::from_secs(1))
         .close_all_connections();
     let mut tun_disable_snap_id: Option<String> = None;
-    {
+    let stage2_res: Result<(), String> = {
         let Ok(mut st) = state.lock() else {
             return (
                 Response::err(
@@ -3213,51 +3856,75 @@ fn handle_core_switch_unlocked(
         // 从 mihomo 的 MIXED / TUN 切至 meow 时，先关闭 clash/config.yaml 的 tun.enable 并回落为 TPROXY
         if fallback_tun_to_tproxy {
             let tun_dev = st.config.core.tun_device.clone();
-            if let Ok(raw_yaml) = fs::read_to_string(&clash_yaml) {
-                let (next_yaml, changed) = sync_tun_in_clash_yaml(&raw_yaml, false, &tun_dev);
-                if changed {
-                    let tx = st.tx_manager_for(ConfigTarget::Clash);
-                    let validator =
-                        MihomoValidator::from_config_for_engine(&st.config, target_engine);
-                    if let Ok(res) = tx.apply(
-                        &next_yaml,
-                        &validator,
-                        TxApplyOptions {
-                            dry_run: false,
-                            expected_sha256: None,
-                            reason: Some("切换至 meow 核心时自动关闭 TUN".to_string()),
-                        },
-                    ) {
-                        tun_disable_snap_id = res.backup_snapshot_id;
+            match fs::read_to_string(&clash_yaml) {
+                Ok(raw_yaml) => {
+                    let (next_yaml, changed) = sync_tun_in_clash_yaml(&raw_yaml, false, &tun_dev);
+                    let apply_res = if changed {
+                        let tx = st.tx_manager_for(ConfigTarget::Clash);
+                        let validator =
+                            MihomoValidator::from_config_for_engine(&st.config, target_engine);
+                        tx.apply(
+                            &next_yaml,
+                            &validator,
+                            TxApplyOptions {
+                                dry_run: false,
+                                expected_sha256: None,
+                                reason: Some("切换至 meow 核心时自动关闭 TUN".to_string()),
+                            },
+                        )
+                        .map(|res| {
+                            tun_disable_snap_id = res.backup_snapshot_id;
+                        })
+                        .map_err(|e| format!("切换至 meow 前关闭 clash/config.yaml TUN 失败：{e}"))
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(err) = apply_res {
+                        st.record_log(LogChannel::Firewall, "ERROR", err.clone());
+                        Err(err)
+                    } else {
+                        st.config.proxy.method = ProxyMethod::Tproxy;
+                        if st.config.proxy.mode == ProxyMode::Core {
+                            st.config.proxy.mode = ProxyMode::Blacklist;
+                        }
+                        Ok(())
                     }
                 }
+                Err(e) => {
+                    let err = format!(
+                        "切换至 meow 前读取 `{}` 关闭 TUN 失败：{e}",
+                        clash_yaml.display()
+                    );
+                    st.record_log(LogChannel::Firewall, "ERROR", err.clone());
+                    Err(err)
+                }
             }
-            st.config.proxy.method = ProxyMethod::Tproxy;
-            if st.config.proxy.mode == ProxyMode::Core {
-                st.config.proxy.mode = ProxyMode::Blacklist;
-            }
+        } else {
+            Ok(())
         }
-    }
+    };
 
     // 阶段 3：[SPAWN_NEW_AND_PROBE]
-    let spawn_res: Result<(u32, MihomoApiClient), String> = {
-        let Ok(mut st) = state.lock() else {
-            return (
-                Response::err(
-                    id,
-                    RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
-                ),
-                DispatchSideEffect::None,
-            );
-        };
-        let mut next_cfg = st.config.clone();
-        next_cfg.core.engine = target_engine;
-        st.core.update_config(next_cfg);
-        st.core.set_meow_strip_reject(strip_reject);
-        match st.core.start() {
-            Ok(pid) => Ok((pid, st.core.api_client())),
-            Err(e) => Err(format!("拉起 {} 失败：{e}", target_engine.as_str())),
+    let spawn_res: Result<(u32, MihomoApiClient), String> = match stage2_res {
+        Ok(()) => {
+            let Ok(mut st) = state.lock() else {
+                return (
+                    Response::err(
+                        id,
+                        RpcError::new(RpcErrorCode::EInternal, "守护状态锁已中毒"),
+                    ),
+                    DispatchSideEffect::None,
+                );
+            };
+            let mut next_cfg = st.config.clone();
+            next_cfg.core.engine = target_engine;
+            st.core.update_config(next_cfg);
+            match st.core.start_prevalidated(strip_reject) {
+                Ok(pid) => Ok((pid, st.core.api_client())),
+                Err(e) => Err(format!("拉起 {} 失败：{e}", target_engine.as_str())),
+            }
         }
+        Err(err) => Err(err),
     };
 
     let probe_outcome: Result<(u32, String), String> = match spawn_res {
@@ -3274,7 +3941,7 @@ fn handle_core_switch_unlocked(
     match probe_outcome {
         Ok((new_pid, version)) => {
             // 全部探针通过 -> [COMMITTED_OBSERVING (60s)]
-            let persist_err = {
+            let (persist_err, fw_sync_err) = {
                 let Ok(mut st) = state.lock() else {
                     return (
                         Response::err(
@@ -3310,13 +3977,16 @@ fn handle_core_switch_unlocked(
                         "切换至 meow 核心：已自动将代理方式从 MIXED/TUN 回落为 TPROXY",
                     );
                 }
+                let mut fw_sync_err: Option<String> = None;
                 if (fallback_tun_to_tproxy || prev_engine != target_engine)
                     && st.firewall.phase() == FirewallPhase::Ready
                 {
-                    let ctx = st.build_runtime_ctx();
-                    let fw_cfg = st.config.clone();
-                    match st.firewall.enable(&fw_cfg, &ctx) {
-                        Ok(_) => {
+                    let ipv6_dns_port = helm_net::ipv6_dns_tproxy_port(&st.config);
+                    match st.rebuild_firewall_preserving_gate_and_bypass() {
+                        Ok(out) => {
+                            for warn in &out.warnings {
+                                st.record_log(LogChannel::Firewall, "WARN", warn.clone());
+                            }
                             st.emit_firewall_phase();
                             st.record_log(
                                 LogChannel::Firewall,
@@ -3324,20 +3994,18 @@ fn handle_core_switch_unlocked(
                                 format!(
                                     "已按活跃核心 {} 同步重建防火墙规则（IPv6 DNS TPROXY -> {}）",
                                     target_engine.as_str(),
-                                    helm_net::ipv6_dns_tproxy_port(&fw_cfg)
+                                    ipv6_dns_port
                                 ),
                             );
                         }
                         Err(e) => {
-                            st.emit_firewall_phase();
-                            st.record_log(
-                                LogChannel::Firewall,
-                                "ERROR",
-                                format!(
-                                    "切换至 {} 后重建防火墙规则失败：{e}",
-                                    target_engine.as_str()
-                                ),
+                            let msg = format!(
+                                "切换至 {} 后重建防火墙规则失败：{e}",
+                                target_engine.as_str()
                             );
+                            st.emit_firewall_phase();
+                            st.record_log(LogChannel::Firewall, "ERROR", msg.clone());
+                            fw_sync_err = Some(msg);
                         }
                     }
                 }
@@ -3351,7 +4019,7 @@ fn handle_core_switch_unlocked(
                         t0.elapsed().as_millis()
                     ),
                 );
-                persist.err()
+                (persist.err(), fw_sync_err)
             };
             if let Some(warn) = persist_err {
                 if let Ok(mut st) = state.lock() {
@@ -3372,7 +4040,7 @@ fn handle_core_switch_unlocked(
                         core_pid: new_pid,
                         elapsed_ms: t0.elapsed().as_millis() as u64,
                         rolled_back: false,
-                        reason: None,
+                        reason: fw_sync_err,
                     },
                 ),
                 DispatchSideEffect::None,
@@ -3382,10 +4050,29 @@ fn handle_core_switch_unlocked(
             if !auto_rollback {
                 if let Ok(mut st) = state.lock() {
                     let _ = st.core.stop();
-                    let mut restored = st.config.clone();
-                    restored.core.engine = prev_engine;
+                    if fallback_tun_to_tproxy {
+                        st.config.proxy.method = cfg_snapshot.proxy.method;
+                        st.config.proxy.mode = cfg_snapshot.proxy.mode;
+                        if let Some(ref snap_id) = tun_disable_snap_id {
+                            let tx = st.tx_manager_for(ConfigTarget::Clash);
+                            let _ = tx.rollback(Some(snap_id));
+                        }
+                    }
+                    st.config.core.engine = prev_engine;
+                    let restored = st.config.clone();
                     st.core.update_config(restored);
+                    st.observation_window = None;
+                    st.core_version = None;
+                    st.desired_running = false;
                     st.core_switch_state = "idle".to_string();
+                    st.emit_core_state(CoreState::Stopped, None);
+                    if st.firewall.gate_state() == GateState::Armed {
+                        if st.firewall.disarm().is_err() {
+                            let cfg = st.config.clone();
+                            st.firewall.rollback(&cfg);
+                        }
+                        st.emit_firewall_phase();
+                    }
                 }
                 switch_guard.mark_finalized();
                 return (
@@ -4786,5 +5473,444 @@ while running:
             .expect_err("meow 下同步 TUN 必须报错");
         assert!(sync_err.contains("meow 核心暂不支持 Android TUN"));
         assert_eq!(fs::read_to_string(&clash_yaml).unwrap(), orig_yaml);
+    }
+
+    #[test]
+    fn helmd_runtime_guards_block_engine_drift_and_meow_tun_on_apply_rollback_and_filter() {
+        let dir = tempdir().unwrap();
+        let helmd_path = dir.path().join("helmd.toml");
+        let mut cfg = HelmdConfig::default();
+        cfg.paths.box_path = dir.path().to_string_lossy().into_owned();
+        cfg.paths.run_path = dir.path().join("run").to_string_lossy().into_owned();
+        cfg.core.engine = CoreEngine::Mihomo;
+        fs::write(&helmd_path, cfg.to_toml_string().unwrap()).unwrap();
+
+        let mut st = DaemonState::new(cfg.clone(), helmd_path.clone());
+        let peer = PeerIdentity::local_root();
+
+        // 先在未运行态写入一份 mihomo 快照，再切换到 meow 配置以便后续验证回滚拦截
+        let mut meow_cfg = cfg.clone();
+        meow_cfg.core.engine = CoreEngine::Meow;
+        let (resp_ok, _) = apply_config_tx(
+            &mut st,
+            1,
+            ConfigTxApplyParams {
+                target: ConfigTarget::Helmd,
+                content: meow_cfg.to_toml_string().unwrap(),
+                dry_run: false,
+                expected_sha256: None,
+                reason: Some("离线切至 meow".to_string()),
+                normalize_groups: false,
+            },
+        );
+        assert!(resp_ok.error.is_none(), "未运行态允许修改 core.engine");
+        assert_eq!(st.config.core.engine, CoreEngine::Meow);
+
+        // 标记核心为运行态后：
+        st.desired_running = true;
+
+        // 1) config.tx_apply(Helmd) 试图静默修改 core.engine 必须被拒并提示 core.switch
+        let (resp_drift, _) = apply_config_tx(
+            &mut st,
+            2,
+            ConfigTxApplyParams {
+                target: ConfigTarget::Helmd,
+                content: cfg.to_toml_string().unwrap(),
+                dry_run: false,
+                expected_sha256: None,
+                reason: None,
+                normalize_groups: false,
+            },
+        );
+        let err_drift = resp_drift
+            .error
+            .expect("运行态静默改写 core.engine 必须被拒");
+        assert_eq!(err_drift.code, RpcErrorCode::EConfigValidationFailed);
+        assert!(err_drift.message.contains("core.switch"));
+
+        // 2) config.rollback(Helmd) 回滚到旧快照（engine=mihomo）同样必须被拒，且磁盘仍为 meow
+        let (resp_rb, _) = dispatch_request(
+            &mut st,
+            &peer,
+            Request::new(3, "config.rollback", Some(json!({ "target": "helmd" }))),
+        );
+        let err_rb = resp_rb.error.expect("运行态回滚到不同引擎快照必须被拒");
+        assert_eq!(err_rb.code, RpcErrorCode::EConfigValidationFailed);
+        assert!(err_rb.message.contains("core.switch"));
+        assert!(fs::read_to_string(&helmd_path)
+            .unwrap()
+            .contains("engine = \"meow\""));
+
+        // 3) apps.set_proxy_filter 在 meow 下试图切到 core(TUN) 模式必须被拒
+        let (resp_filter, _) = dispatch_request(
+            &mut st,
+            &peer,
+            Request::new(
+                4,
+                "apps.set_proxy_filter",
+                Some(json!({
+                    "proxy_mode": "core",
+                    "user_packages_list": [],
+                    "gid_list": [],
+                    "apply_now": false
+                })),
+            ),
+        );
+        let err_filter = resp_filter
+            .error
+            .expect("meow 下 apps.set_proxy_filter 切 core(TUN) 必须被拒");
+        assert_eq!(err_filter.code, RpcErrorCode::EConfigValidationFailed);
+        assert!(err_filter.message.contains("meow 核心暂不支持 Android TUN"));
+        assert_eq!(st.config.proxy.mode, ProxyMode::Blacklist);
+    }
+
+    #[test]
+    fn switch_in_progress_rejects_mutating_rpcs_with_lock_busy() {
+        let dir = tempdir().unwrap();
+        let mut cfg = HelmdConfig::default();
+        cfg.paths.box_path = dir.path().to_string_lossy().into_owned();
+        cfg.paths.run_path = dir.path().join("run").to_string_lossy().into_owned();
+        let helmd_path = dir.path().join("helmd.toml");
+        fs::write(&helmd_path, cfg.to_toml_string().unwrap()).unwrap();
+
+        let mut st = DaemonState::new(cfg, helmd_path);
+        st.switch_in_progress = true;
+        let peer = PeerIdentity::local_root();
+
+        let blocked_methods = [
+            "service.start",
+            "service.stop",
+            "service.restart",
+            "firewall.enable",
+            "firewall.renew",
+            "firewall.disable",
+            "firewall.repair",
+            "config.tx_apply",
+            "config.rollback",
+            "config.sub_set",
+            "apps.set_proxy_filter",
+            "apps.set_block_list",
+        ];
+        for (idx, method) in blocked_methods.iter().enumerate() {
+            let (resp, _) =
+                dispatch_request(&mut st, &peer, Request::new(idx as u64 + 1, *method, None));
+            let err = resp
+                .error
+                .unwrap_or_else(|| panic!("{method} 在切核期间必须返回 ELockBusy"));
+            assert_eq!(
+                err.code,
+                RpcErrorCode::ELockBusy,
+                "{method} 应返回 ELockBusy"
+            );
+        }
+
+        // 只读状态查询不受写互斥影响
+        let (status_resp, _) =
+            dispatch_request(&mut st, &peer, Request::new(99, "status.get", None));
+        assert!(status_resp.error.is_none());
+    }
+
+    #[test]
+    fn core_switch_without_auto_rollback_restores_tun_config_and_stops_cleanly() {
+        let dir = tempdir().unwrap();
+        let box_dir = dir.path().join("helm");
+        let clash_dir = box_dir.join("clash");
+        let run_dir = box_dir.join("run");
+        let bin_dir = box_dir.join("bin");
+        fs::create_dir_all(&clash_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let clash_yaml = clash_dir.join("config.yaml");
+        let orig_clash =
+            "mixed-port: 7890\ntproxy-port: 1536\ntun:\n  enable: true\n  device: Meta\n";
+        fs::write(&clash_yaml, orig_clash).unwrap();
+
+        let reload_log = dir.path().join("reloads.log");
+        let mihomo_bin = bin_dir.join("clash");
+        let meow_bin = bin_dir.join("meow");
+        write_mock_uds_core_script(
+            &mihomo_bin,
+            "-ext-ctl-unix",
+            "v1.19.34",
+            true,
+            200,
+            &reload_log,
+        );
+        // meow 预检通过但 DNS 探针返回 500 触发失败
+        write_mock_uds_core_script(
+            &meow_bin,
+            "--ext-ctl-unix",
+            "v0.34.1",
+            true,
+            500,
+            &reload_log,
+        );
+
+        let helmd_path = box_dir.join("helmd.toml");
+        let mut cfg = HelmdConfig::default();
+        cfg.proxy.method = ProxyMethod::Mixed;
+        cfg.proxy.mode = ProxyMode::Core;
+        cfg.paths.box_path = box_dir.to_string_lossy().into_owned();
+        cfg.paths.bin_path = mihomo_bin.to_string_lossy().into_owned();
+        cfg.paths.run_path = run_dir.to_string_lossy().into_owned();
+        cfg.paths.pid_file = run_dir.join("clash.pid").to_string_lossy().into_owned();
+        cfg.core.meow_bin_path = meow_bin.to_string_lossy().into_owned();
+        cfg.ipc.core_controller_unix = run_dir.join("core.sock").to_string_lossy().into_owned();
+        fs::write(&helmd_path, cfg.to_toml_string().unwrap()).unwrap();
+
+        let mut daemon_state = DaemonState::new(cfg, helmd_path);
+        daemon_state.core = daemon_state
+            .core
+            .with_port_check(false)
+            .with_startup_timeout(Duration::from_secs(3));
+        let _orig_pid = daemon_state.core.start().expect("启动模拟 mihomo 应成功");
+        daemon_state.desired_running = true;
+
+        let state = Arc::new(Mutex::new(daemon_state));
+        let peer = PeerIdentity::local_root();
+
+        let (resp, _) = dispatch_request_unlocked_aware(
+            &state,
+            &peer,
+            Request::new(
+                1,
+                "core.switch",
+                Some(json!({
+                    "target_engine": "meow",
+                    "verify_timeout_ms": 500,
+                    "auto_rollback": false
+                })),
+            ),
+        );
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(RpcErrorCode::ECoreUnavailable)
+        );
+
+        let st = state.lock().unwrap();
+        assert!(!st.switch_in_progress);
+        assert!(
+            !st.desired_running,
+            "!auto_rollback 失败后必须置 desired_running=false"
+        );
+        assert_eq!(st.config.core.engine, CoreEngine::Mihomo);
+        assert_eq!(st.config.proxy.method, ProxyMethod::Mixed);
+        assert_eq!(st.config.proxy.mode, ProxyMode::Core);
+        assert_eq!(st.core_switch_state, "idle");
+        assert!(
+            st.recent_events.iter().any(|e| matches!(
+                e.payload,
+                DaemonEventPayload::CoreStateChanged {
+                    state: CoreState::Stopped,
+                    pid: None
+                }
+            )),
+            "必须发出 CoreState::Stopped 事件"
+        );
+        let restored_clash = fs::read_to_string(&clash_yaml).unwrap();
+        assert!(
+            restored_clash.contains("enable: true"),
+            "必须回滚阶段 2 关闭的 tun.enable：{restored_clash}"
+        );
+    }
+
+    #[test]
+    fn rules_dynamic_apply_unlocked_releases_daemon_lock_during_http_reload() {
+        let dir = tempdir().unwrap();
+        let clash_dir = dir.path().join("clash");
+        let run_dir = dir.path().join("run");
+        fs::create_dir_all(&clash_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let mihomo_sock = dir.path().join("slow_dyn.sock");
+
+        let listener = UnixListener::bind(&mihomo_sock).unwrap();
+        let (entered_http_tx, entered_http_rx) = mpsc::channel::<()>();
+        let mock_srv = thread::spawn(move || {
+            // GET /version (sleep 250ms) + 2x PUT /providers/rules/...
+            for idx in 0..3 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                if idx == 0 {
+                    let _ = entered_http_tx.send(());
+                    thread::sleep(Duration::from_millis(250));
+                    let body = r#"{"version":"v1.19.34"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+
+        let mut cfg = HelmdConfig::default();
+        cfg.paths.box_path = dir.path().to_string_lossy().into_owned();
+        cfg.paths.run_path = run_dir.to_string_lossy().into_owned();
+        cfg.ipc.core_controller_unix = mihomo_sock.to_string_lossy().into_owned();
+        let helmd_path = dir.path().join("helmd.toml");
+        fs::write(&helmd_path, cfg.to_toml_string().unwrap()).unwrap();
+
+        let state = Arc::new(Mutex::new(DaemonState::new(cfg, helmd_path)));
+        let state_bg = Arc::clone(&state);
+        let apply_handle = thread::spawn(move || {
+            dispatch_request_unlocked_aware(
+                &state_bg,
+                &PeerIdentity::local_root(),
+                Request::new(
+                    1,
+                    "rules.dynamic_apply",
+                    Some(json!({
+                        "match_type": "DOMAIN",
+                        "target": "lockfree.example.com",
+                        "action": "DIRECT",
+                        "source_label": "test",
+                        "prev_action": "PROXY",
+                        "prev_rule": "MATCH",
+                        "close_matching_conns": false
+                    })),
+                ),
+            )
+        });
+
+        // 确定性等待后台线程已进入 HTTP 阻塞阶段，再并发调用 status.get 验证无锁竞争
+        entered_http_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("mock_srv 应收到 GET /version 请求");
+        let t_status = Instant::now();
+        let (st_resp, _) = dispatch_request_unlocked_aware(
+            &state,
+            &PeerIdentity::local_root(),
+            Request::new(2, "status.get", None),
+        );
+        let status_elapsed = t_status.elapsed();
+        assert!(st_resp.error.is_none());
+        assert!(
+            status_elapsed < Duration::from_millis(100),
+            "rules.dynamic_apply 执行 HTTP 重载时不得持有全局锁，status.get 耗时 {:?}",
+            status_elapsed
+        );
+
+        let (apply_resp, _) = apply_handle.join().unwrap();
+        let res: DynamicRuleApplyResult =
+            serde_json::from_value(apply_resp.result.unwrap()).unwrap();
+        assert!(res.reloaded);
+        mock_srv.join().unwrap();
+    }
+
+    #[test]
+    fn rebuild_firewall_preserves_disarmed_and_wifi_bypass_and_resets_on_bypass_failure() {
+        struct FakeFirewall {
+            gate: GateState,
+            bypass_active: bool,
+            fail_bypass: bool,
+            disarm_calls: usize,
+            bypass_calls: usize,
+        }
+
+        impl FirewallRebuildTarget for FakeFirewall {
+            fn gate_state(&self) -> GateState {
+                self.gate
+            }
+
+            fn enable_rules(
+                &mut self,
+                _cfg: &HelmdConfig,
+                _ctx: &FirewallRuntimeContext,
+            ) -> Result<EnableOutcome, NetError> {
+                // 模拟真实 enable() 重建规则后默认回到 Armed 且清空旁路链
+                self.gate = GateState::Armed;
+                self.bypass_active = false;
+                Ok(EnableOutcome {
+                    effective_method: helm_net::EffectiveMethod::Tproxy,
+                    gate_state: GateState::Armed,
+                    warnings: Vec::new(),
+                })
+            }
+
+            fn disarm_gate(&mut self) -> Result<(), NetError> {
+                self.disarm_calls += 1;
+                self.gate = GateState::Disarmed;
+                Ok(())
+            }
+
+            fn enable_wifi_bypass(&mut self) -> Result<(), NetError> {
+                self.bypass_calls += 1;
+                if self.fail_bypass {
+                    return Err(NetError::CommandFailed {
+                        cmd: "iptables-restore".to_string(),
+                        message: "injected bypass failure".to_string(),
+                    });
+                }
+                self.bypass_active = true;
+                Ok(())
+            }
+        }
+
+        let cfg = HelmdConfig::default();
+        let ctx = FirewallRuntimeContext::default();
+
+        // 1) 原为 Disarmed + wifi_bypassed=true：重建后必须自动恢复 Disarmed 并重挂旁路
+        let mut fw = FakeFirewall {
+            gate: GateState::Disarmed,
+            bypass_active: true,
+            fail_bypass: false,
+            disarm_calls: 0,
+            bypass_calls: 0,
+        };
+        let mut wifi_bypassed = true;
+        let out = rebuild_firewall_preserving_gate_and_bypass_with(
+            &mut fw,
+            &mut wifi_bypassed,
+            &cfg,
+            &ctx,
+        )
+        .expect("保留状态重建防火墙应成功");
+        assert_eq!(out.gate_state, GateState::Disarmed);
+        assert_eq!(fw.gate, GateState::Disarmed);
+        assert!(fw.bypass_active);
+        assert!(wifi_bypassed);
+        assert_eq!(fw.disarm_calls, 1);
+        assert_eq!(fw.bypass_calls, 1);
+
+        // 2) 若重建后重挂 bypass_enable 失败，必须将 wifi_bypassed 同步复位为 false 并输出告警
+        fw.fail_bypass = true;
+        let out2 = rebuild_firewall_preserving_gate_and_bypass_with(
+            &mut fw,
+            &mut wifi_bypassed,
+            &cfg,
+            &ctx,
+        )
+        .expect("主防火墙重建仍应成功");
+        assert_eq!(out2.gate_state, GateState::Disarmed);
+        assert!(!wifi_bypassed, "bypass_enable 失败后必须复位 wifi_bypassed");
+        assert!(!fw.bypass_active);
+        assert!(out2.warnings.iter().any(|w| w.contains("Wi-Fi 旁路")));
+
+        // 3) 原为 Armed + wifi_bypassed=false：不得误调 disarm 或 bypass_enable
+        let mut fw_armed = FakeFirewall {
+            gate: GateState::Armed,
+            bypass_active: false,
+            fail_bypass: false,
+            disarm_calls: 0,
+            bypass_calls: 0,
+        };
+        let mut bypass_off = false;
+        let out3 = rebuild_firewall_preserving_gate_and_bypass_with(
+            &mut fw_armed,
+            &mut bypass_off,
+            &cfg,
+            &ctx,
+        )
+        .expect("Armed 状态重建应成功");
+        assert_eq!(out3.gate_state, GateState::Armed);
+        assert_eq!(fw_armed.disarm_calls, 0);
+        assert_eq!(fw_armed.bypass_calls, 0);
     }
 }

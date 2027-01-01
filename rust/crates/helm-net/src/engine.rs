@@ -8,8 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{FirewallBackend, NetError, SysNetOps};
 use crate::inspect::{
-    check_clean, check_gate_state, check_rules, has_helm_rules, CheckReport, IptablesSnapshot,
-    NetStateDump,
+    check_clean, check_gate_state, check_rules, CheckReport, IptablesSnapshot, NetStateDump,
 };
 use crate::plan::{
     build_rule_plan, render_gate_switch_commands, render_local_ip_sync_batch,
@@ -144,24 +143,24 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
 
         let mut warnings = Vec::new();
 
-        // 1. 仅当存在残留 Helm 规则时才清理，避免多余开销
+        // 1. 只要存在任何 Helm 残留（含纯 Core/TUN 策略路由、FORWARD 与 Fake-IP ICMP DNAT）即先清理
         if let Ok(dump) = self.capture_dump(&cfg.core.tun_device) {
-            if has_helm_rules(&dump.v4, &dump.v6) {
+            if !check_clean(cfg, &dump).ok {
                 self.destroy_helm_rules(cfg);
             }
         }
 
-        // 2. 非纯 TUN 模式下调优内核参数与 tether_offload，并探测 TPROXY 支持
+        // 2. 调优内核参数与 tether_offload，非纯 TUN 模式下探测 TPROXY 支持
         let mut method = EffectiveMethod::from(cfg.proxy.method);
+        let tether_offload = cfg.hotspot.effective_tether_offload();
         if cfg.proxy.mode != ProxyMode::Core {
-            warnings.extend(
-                self.sys
-                    .optimize_kernel_sysctls(cfg.hotspot.effective_tether_offload()),
-            );
+            warnings.extend(self.sys.optimize_kernel_sysctls(tether_offload));
             if method == EffectiveMethod::Tproxy && !self.backend.probe_tproxy_support() {
                 warnings.push("内核不支持 TPROXY，已自动降级至 REDIRECT_FALLBACK".to_string());
                 method = EffectiveMethod::RedirectFallback;
             }
+        } else {
+            warnings.extend(self.sys.apply_tether_offload(tether_offload));
         }
 
         // 3. IPv6 协议栈启停准备（纯 REDIRECT 模式强制禁用 IPv6 防止 Fake-IPv6 黑洞；切回 TPROXY 或关闭时自动恢复）
@@ -240,6 +239,16 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
             return Err(err);
         }
 
+        // REDIRECT 首启时清理已有直连 conntrack，避免 nat 表仅对 NEW 状态生效导致存量连接绕过代理
+        if cfg.proxy.mode != ProxyMode::Core
+            && matches!(
+                method,
+                EffectiveMethod::Redirect | EffectiveMethod::RedirectFallback
+            )
+        {
+            let _ = self.sys.flush_conntrack();
+        }
+
         self.effective_method = Some(method);
         self.v4_gates = plan.v4_gates;
         self.v6_gates = plan.v6_gates;
@@ -265,7 +274,7 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
         let _ = self.sys.apply_tether_offload(true);
         self.destroy_helm_rules(cfg);
 
-        if !self.disabled_ipv6_ifaces.is_empty() || !cfg.routing.ipv6 {
+        if self.should_restore_ipv6(cfg) {
             let tracked = std::mem::take(&mut self.disabled_ipv6_ifaces);
             let all_share_ifaces = cfg.hotspot.all_share_ifaces();
             let _ = self.sys.restore_ipv6_interfaces(
@@ -278,6 +287,7 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
 
         self.v4_gates.clear();
         self.v6_gates.clear();
+        self.effective_method = None;
         self.gate_state = GateState::Unknown;
 
         let dump = self.capture_dump(&cfg.core.tun_device)?;
@@ -292,15 +302,20 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
 
     /// 防断网原子回滚：卸载所有自定义链、策略路由、恢复 `tether_offload=1` 与 IPv6 RA。
     pub fn rollback(&mut self, cfg: &HelmdConfig) {
+        self.rollback_inner(cfg, false);
+    }
+
+    fn rollback_inner(&mut self, cfg: &HelmdConfig, force_restore_ipv6: bool) {
         self.phase = FirewallPhase::Failed;
         self.gate_state = GateState::Unknown;
+        self.effective_method = None;
         self.v4_gates.clear();
         self.v6_gates.clear();
 
         let _ = self.sys.apply_tether_offload(true);
         self.destroy_helm_rules(cfg);
 
-        if !self.disabled_ipv6_ifaces.is_empty() || !cfg.routing.ipv6 {
+        if force_restore_ipv6 || self.should_restore_ipv6(cfg) {
             let tracked = std::mem::take(&mut self.disabled_ipv6_ifaces);
             let all_share_ifaces = cfg.hotspot.all_share_ifaces();
             let _ = self.sys.restore_ipv6_interfaces(
@@ -312,9 +327,18 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
         }
     }
 
-    /// 紧急逃生清理（`helmctl emergency-clean`）：无视内部状态强制复位全机网络。
+    fn should_restore_ipv6(&self, cfg: &HelmdConfig) -> bool {
+        let was_redirect = matches!(
+            self.effective_method,
+            Some(EffectiveMethod::Redirect | EffectiveMethod::RedirectFallback)
+        ) || (cfg.proxy.mode != ProxyMode::Core
+            && matches!(cfg.proxy.method, ProxyMethod::Redirect));
+        !self.disabled_ipv6_ifaces.is_empty() || !cfg.routing.ipv6 || was_redirect
+    }
+
+    /// 紧急逃生清理（`helmctl emergency-clean`）：无视内部状态强制复位全机网络并无条件恢复 IPv6。
     pub fn emergency_clean(&mut self, cfg: &HelmdConfig) -> Result<CheckReport, NetError> {
-        self.rollback(cfg);
+        self.rollback_inner(cfg, true);
         let dump = self.capture_dump(&cfg.core.tun_device)?;
         let report = check_clean(cfg, &dump);
         if report.ok {
@@ -401,12 +425,14 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
         for family in [IpFamily::V4, IpFamily::V6] {
             let snap = IptablesSnapshot::parse(&self.backend.dump_save(family)?);
             let mut targets = Vec::new();
-            for table in [TableKind::Mangle, TableKind::Nat] {
+            for table in [TableKind::Mangle, TableKind::Nat, TableKind::Filter] {
                 for chain in [
                     "BOX_LOCAL",
                     "BOX_EXTERNAL",
                     "CLASH_DNS_LOCAL",
                     "CLASH_DNS_EXTERNAL",
+                    "IPV6_DISABLE",
+                    "IPV6_DISABLE_FWD",
                 ] {
                     if snap.has_chain(table, chain) {
                         targets.push(GateTarget::new(table, chain));
@@ -420,8 +446,9 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
         Ok(())
     }
 
-    /// 移除 `NET_BYPASS` 临时旁路。
+    /// 移除 `NET_BYPASS` 临时旁路规则（实际移除后清理 conntrack）。
     pub fn bypass_disable(&mut self) {
+        let mut removed_any = false;
         for family in [IpFamily::V4, IpFamily::V6] {
             let Ok(raw) = self.backend.dump_save(family) else {
                 continue;
@@ -434,15 +461,24 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
                     "CLASH_DNS_LOCAL",
                     "CLASH_DNS_EXTERNAL",
                     "BOX_INPUT_FILTER",
+                    "IPV6_DISABLE",
+                    "IPV6_DISABLE_FWD",
                 ] {
-                    if snap.has_jump(table, chain, "NET_BYPASS") {
-                        self.delete_jump_loop(family, table, chain, "NET_BYPASS");
+                    if let Some(tbl) = snap.table(table) {
+                        for rule in tbl.chain_rules(chain) {
+                            if rule.contains("--comment NET_BYPASS")
+                                || rule.contains("--comment \"NET_BYPASS\"")
+                            {
+                                self.delete_exact_rule_spec(family, table, chain, rule);
+                                removed_any = true;
+                            }
+                        }
                     }
                 }
-                if snap.has_chain(table, "NET_BYPASS") {
-                    self.flush_and_delete_chain(family, table, "NET_BYPASS");
-                }
             }
+        }
+        if removed_any {
+            let _ = self.sys.flush_conntrack();
         }
     }
 
@@ -614,22 +650,6 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
         let _ = self.sys.flush_conntrack();
     }
 
-    fn delete_jump_loop(&self, family: IpFamily, table: TableKind, chain: &str, target: &str) {
-        let args = vec![
-            "-t".to_string(),
-            table.as_str().to_string(),
-            "-D".to_string(),
-            chain.to_string(),
-            "-j".to_string(),
-            target.to_string(),
-        ];
-        for _ in 0..8 {
-            if self.backend.run_iptables(family, &args).is_err() {
-                break;
-            }
-        }
-    }
-
     fn delete_exact_rule_spec(
         &self,
         family: IpFamily,
@@ -645,25 +665,6 @@ impl<B: FirewallBackend, S: SysNetOps> FirewallEngine<B, S> {
         ];
         args.extend(split_iptables_tokens(rule_spec));
         let _ = self.backend.run_iptables(family, &args);
-    }
-
-    #[allow(dead_code)]
-    fn flush_and_delete_chain(&self, family: IpFamily, table: TableKind, chain: &str) {
-        let flush_args = vec![
-            "-t".to_string(),
-            table.as_str().to_string(),
-            "-F".to_string(),
-            chain.to_string(),
-        ];
-        let _ = self.backend.run_iptables(family, &flush_args);
-
-        let del_args = vec![
-            "-t".to_string(),
-            table.as_str().to_string(),
-            "-X".to_string(),
-            chain.to_string(),
-        ];
-        let _ = self.backend.run_iptables(family, &del_args);
     }
 }
 
@@ -934,6 +935,8 @@ mod tests {
     struct MockSysState {
         v4_rule: bool,
         v6_rule: bool,
+        tun_forward_dev: Option<String>,
+        tun_bypass: bool,
         tether_offload_history: Vec<bool>,
         conntrack_flushes: usize,
         ipv6_restored_calls: usize,
@@ -955,27 +958,35 @@ mod tests {
     impl SysNetOps for MockSys {
         fn dump_route_rules(&self) -> Result<RouteRuleSnapshot, NetError> {
             let st = self.state.borrow();
+            let mut v4_rules = String::new();
+            let mut v6_rules = String::new();
+            let mut v4_table_2024 = String::new();
+            let mut v6_table_2024 = String::new();
+
+            if st.v4_rule {
+                v4_rules.push_str("2024: from all fwmark 0x1000000/0x1000000 lookup 2024\n");
+                v4_table_2024.push_str("local default dev lo scope host\n");
+            }
+            if st.v6_rule {
+                v6_rules.push_str("2024: from all fwmark 0x1000000/0x1000000 lookup 2024\n");
+                v6_table_2024.push_str("local default dev lo scope host\n");
+            }
+            if let Some(dev) = &st.tun_forward_dev {
+                for pref in [5000, 5010, 5020, 5025, 5030, 5040, 5050, 6000, 7000] {
+                    v4_rules.push_str(&format!("{pref}: from all lookup 2024\n"));
+                }
+                v4_table_2024.push_str(&format!("default dev {dev} scope link\n"));
+            }
+            if st.tun_bypass {
+                v4_rules.push_str("8990: from all not iif lo goto 9010\n");
+                v6_rules.push_str("8990: from all not iif lo goto 9010\n");
+            }
+
             Ok(RouteRuleSnapshot {
-                v4_rules: if st.v4_rule {
-                    "2024: from all fwmark 0x1000000/0x1000000 lookup 2024\n".to_string()
-                } else {
-                    String::new()
-                },
-                v6_rules: if st.v6_rule {
-                    "2024: from all fwmark 0x1000000/0x1000000 lookup 2024\n".to_string()
-                } else {
-                    String::new()
-                },
-                v4_table_2024: if st.v4_rule {
-                    "local default dev lo scope host\n".to_string()
-                } else {
-                    String::new()
-                },
-                v6_table_2024: if st.v6_rule {
-                    "local default dev lo scope host\n".to_string()
-                } else {
-                    String::new()
-                },
+                v4_rules,
+                v6_rules,
+                v4_table_2024,
+                v6_table_2024,
             })
         }
 
@@ -996,15 +1007,23 @@ mod tests {
             }
         }
 
-        fn apply_tun_forward_rules(
-            &self,
-            _tun_dev: &str,
-            _bypass_ap: bool,
-        ) -> Result<(), NetError> {
+        fn apply_tun_forward_rules(&self, tun_dev: &str, bypass_ap: bool) -> Result<(), NetError> {
+            let mut st = self.state.borrow_mut();
+            st.tun_forward_dev = None;
+            st.tun_bypass = false;
+            if bypass_ap {
+                st.tun_bypass = true;
+            } else {
+                st.tun_forward_dev = Some(tun_dev.to_string());
+            }
             Ok(())
         }
 
-        fn remove_tun_forward_rules(&self, _tun_dev: &str) {}
+        fn remove_tun_forward_rules(&self, _tun_dev: &str) {
+            let mut st = self.state.borrow_mut();
+            st.tun_forward_dev = None;
+            st.tun_bypass = false;
+        }
 
         fn list_local_ips(&self) -> (Vec<Ipv4Net>, Vec<Ipv6Net>) {
             (
@@ -1093,13 +1112,16 @@ mod tests {
         engine.bypass_enable().expect("bypass_enable 应成功");
         let snap_after_bypass =
             IptablesSnapshot::parse(&engine.backend().dump_save(IpFamily::V4).unwrap());
-        assert!(snap_after_bypass.has_jump(TableKind::Mangle, "BOX_LOCAL", "NET_BYPASS"));
+        assert!(snap_after_bypass
+            .has_rule_matching(TableKind::Mangle, "BOX_LOCAL", |r| r.contains("NET_BYPASS")
+                && r.contains("-j RETURN")));
         engine.bypass_disable();
 
-        // 完整停用并确认清零 + 恢复 tether_offload=true
+        // 完整停用并确认清零 + effective_method 复位 + 恢复 tether_offload=true
         let clean = engine.disable(&cfg).expect("disable 应成功");
         assert!(clean.ok, "卸载后不应有残留：{:?}", clean.issues);
         assert_eq!(engine.phase(), FirewallPhase::Stopped);
+        assert_eq!(engine.effective_method(), None);
         assert_eq!(
             engine
                 .sys()
@@ -1229,5 +1251,172 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn core_to_tproxy_switch_cleans_tun_rules_and_routes() {
+        let mut core_cfg = HelmdConfig::default();
+        core_cfg.proxy.mode = ProxyMode::Core;
+        core_cfg.hotspot.enable_ap_proxy = true;
+        core_cfg.hotspot.enable_usb_proxy = true;
+        core_cfg.hotspot.enable_bt_proxy = true;
+
+        let sys = MockSys::new();
+        sys.state.borrow_mut().tun_present = true;
+        let mut engine = FirewallEngine::new(MockBackend::new(true), sys);
+        let ctx = FirewallRuntimeContext {
+            core_uid_gid: Some((0, 3005)),
+            ..Default::default()
+        };
+
+        // 1. 先启用纯 Core/TUN（零自定义链，仅有 TUN 策略路由 + FORWARD ACCEPT）
+        engine.enable(&core_cfg, &ctx).expect("Core 启用应成功");
+        assert!(engine.check(&core_cfg).unwrap().ok);
+        assert_eq!(
+            engine.sys().state.borrow().tun_forward_dev.as_deref(),
+            Some("Meta")
+        );
+
+        // 2. 切回 TPROXY（模拟旧 TUN 设备尚未消失的竞态），必须先清理全部 TUN 路由与 FORWARD 规则
+        let mut tproxy_cfg = core_cfg.clone();
+        tproxy_cfg.proxy.mode = ProxyMode::Blacklist;
+        tproxy_cfg.proxy.method = ProxyMethod::Tproxy;
+        engine
+            .enable(&tproxy_cfg, &ctx)
+            .expect("从 Core 切回 TPROXY 应成功");
+
+        assert!(engine.check(&tproxy_cfg).unwrap().ok);
+        assert_eq!(
+            engine.sys().state.borrow().tun_forward_dev,
+            None,
+            "切回 TPROXY 后不得残留 table 2024 default dev Meta 与 pref 5000..8000"
+        );
+        let v4_snap = IptablesSnapshot::parse(&engine.backend().dump_save(IpFamily::V4).unwrap());
+        let v6_snap = IptablesSnapshot::parse(&engine.backend().dump_save(IpFamily::V6).unwrap());
+        assert!(
+            !v4_snap.has_rule_matching(TableKind::Filter, "FORWARD", |r| r.contains("Meta")),
+            "切回 TPROXY 后 v4 FORWARD 不得残留 TUN 放行规则"
+        );
+        assert!(
+            !v6_snap.has_rule_matching(TableKind::Filter, "FORWARD", |r| r.contains("Meta")),
+            "切回 TPROXY 后 v6 FORWARD 不得残留 TUN 放行规则"
+        );
+    }
+
+    #[test]
+    fn core_mode_applies_tether_offload_when_share_proxy_enabled() {
+        let mut cfg = HelmdConfig::default();
+        cfg.proxy.mode = ProxyMode::Core;
+        cfg.hotspot.enable_ap_proxy = true;
+        cfg.hotspot.enable_usb_proxy = false;
+        cfg.hotspot.enable_bt_proxy = false;
+
+        let sys = MockSys::new();
+        sys.state.borrow_mut().tun_present = true;
+        let mut engine = FirewallEngine::new(MockBackend::new(true), sys);
+        let ctx = FirewallRuntimeContext {
+            core_uid_gid: Some((0, 3005)),
+            ..Default::default()
+        };
+
+        engine.enable(&cfg, &ctx).expect("Core 模式启用应成功");
+        assert_eq!(
+            engine.sys().state.borrow().tether_offload_history,
+            vec![false],
+            "纯 Core/TUN 开启共享代理时必须关闭 tether_offload"
+        );
+
+        engine.disable(&cfg).expect("Core 模式停用应成功");
+        assert_eq!(
+            engine.sys().state.borrow().tether_offload_history,
+            vec![false, true],
+            "停用后必须恢复 tether_offload=true"
+        );
+    }
+
+    #[test]
+    fn emergency_clean_unconditionally_restores_ipv6_and_redirect_disable_restores_ipv6() {
+        // 1. 全新引擎实例（无 tracked 状态，且配置 ipv6=true / TPROXY）执行 emergency_clean 也必须恢复 IPv6
+        let cfg = HelmdConfig::default();
+        let mut fresh = FirewallEngine::new(MockBackend::new(true), MockSys::new());
+        let report = fresh.emergency_clean(&cfg).expect("emergency_clean 应成功");
+        assert!(report.ok);
+        assert_eq!(
+            fresh.sys().state.borrow().ipv6_restored_calls,
+            1,
+            "emergency_clean 必须无条件执行 restore_ipv6_interfaces"
+        );
+
+        // 2. REDIRECT 模式下即便 disabled_ipv6_ifaces 为空（如重启后），disable/rollback 也应恢复 IPv6
+        let mut redir_cfg = HelmdConfig::default();
+        redir_cfg.routing.ipv6 = true;
+        redir_cfg.proxy.method = ProxyMethod::Redirect;
+        let mut redir_engine = FirewallEngine::new(MockBackend::new(true), MockSys::new());
+        redir_engine.disable(&redir_cfg).expect("disable 应成功");
+        assert_eq!(
+            redir_engine.sys().state.borrow().ipv6_restored_calls,
+            1,
+            "REDIRECT 模式 disable 必须恢复 IPv6"
+        );
+        redir_engine.rollback(&redir_cfg);
+        assert_eq!(
+            redir_engine.sys().state.borrow().ipv6_restored_calls,
+            2,
+            "REDIRECT 模式 rollback 必须恢复 IPv6"
+        );
+    }
+
+    #[test]
+    fn ipv6_disable_respects_gate_disarm_and_net_bypass() {
+        let mut cfg = HelmdConfig::default();
+        cfg.routing.ipv6 = false;
+        let ctx = FirewallRuntimeContext {
+            core_uid_gid: Some((0, 3005)),
+            ..Default::default()
+        };
+        let mut engine = FirewallEngine::new(MockBackend::new(true), MockSys::new());
+        engine.enable(&cfg, &ctx).expect("启用应成功");
+
+        engine.disarm().expect("disarm 应覆盖 IPV6_DISABLE 门控");
+        let snap6 = IptablesSnapshot::parse(&engine.backend().dump_save(IpFamily::V6).unwrap());
+        assert_eq!(
+            check_gate_state(
+                &snap6,
+                &[
+                    GateTarget::new(TableKind::Filter, "IPV6_DISABLE"),
+                    GateTarget::new(TableKind::Filter, "IPV6_DISABLE_FWD"),
+                ]
+            ),
+            GateState::Disarmed
+        );
+
+        engine.arm().expect("arm 应恢复 IPV6_DISABLE 门控");
+        engine
+            .bypass_enable()
+            .expect("bypass_enable 应同时挂接 IPV6_DISABLE/IPV6_DISABLE_FWD");
+        let snap6_bypass =
+            IptablesSnapshot::parse(&engine.backend().dump_save(IpFamily::V6).unwrap());
+        assert!(
+            snap6_bypass.has_rule_matching(TableKind::Filter, "IPV6_DISABLE", |r| r
+                .contains("NET_BYPASS")
+                && r.contains("-j RETURN"))
+        );
+        assert!(
+            snap6_bypass.has_rule_matching(TableKind::Filter, "IPV6_DISABLE_FWD", |r| r
+                .contains("NET_BYPASS")
+                && r.contains("-j RETURN"))
+        );
+
+        engine.bypass_disable();
+        let snap6_after =
+            IptablesSnapshot::parse(&engine.backend().dump_save(IpFamily::V6).unwrap());
+        assert!(
+            !snap6_after.has_rule_matching(TableKind::Filter, "IPV6_DISABLE", |r| r
+                .contains("NET_BYPASS"))
+        );
+        assert!(
+            !snap6_after.has_rule_matching(TableKind::Filter, "IPV6_DISABLE_FWD", |r| r
+                .contains("NET_BYPASS"))
+        );
     }
 }

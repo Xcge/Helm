@@ -2,7 +2,6 @@
 # Helm v8.2 刷机包组装脚本（一体化打包 Rust helmd + mihomo/meow + 个人签名 Helm App APK）
 # - 集成静态交叉编译产物 helmd（aarch64-unknown-linux-musl）
 # - 默认编译并用本地个人 keystore 签名 Android Release APK，打入包内 app/Helm.apk
-# - 彻底移除 webroot/、Zashboard、外部 curl
 # - 支持 --skip-download、--mihomo-bin <path>、--with-meow、--meow-bin <path>、--apk <path>、--no-apk、--keystore <path>、--ks-pass-file <path>
 
 set -euo pipefail
@@ -117,7 +116,7 @@ echo "==> 1/5 编译并验证 Rust 静态产物 (aarch64-unknown-linux-musl)"
 "${REPO_ROOT}/rust/scripts/build-musl.sh"
 HELMD_BIN="${REPO_ROOT}/rust/target/aarch64-unknown-linux-musl/release/helmd"
 
-echo "==> 2/5 组装极薄模块骨架（无 webroot / 无 Zashboard / 无 curl）"
+echo "==> 2/5 组装极薄模块骨架"
 mkdir -p "${STAGE_DIR}/META-INF/com/google/android"
 mkdir -p "${STAGE_DIR}/helm/bin"
 mkdir -p "${STAGE_DIR}/helm/clash"
@@ -133,7 +132,6 @@ cp -f "${REPO_ROOT}/module/uninstall.sh" "${STAGE_DIR}/"
 cp -f "${REPO_ROOT}/module/sepolicy.rule" "${STAGE_DIR}/"
 cp -f "${REPO_ROOT}/helm/block.list" "${STAGE_DIR}/helm/"
 cp -a "${REPO_ROOT}/helm/clash/." "${STAGE_DIR}/helm/clash/"
-rm -rf "${STAGE_DIR}/helm/clash/webroot"
 
 cp -f "${HELMD_BIN}" "${STAGE_DIR}/helm/bin/helmd"
 chmod 0755 "${STAGE_DIR}/helm/bin/helmd"

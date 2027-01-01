@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 
 data class OverviewUiState(
     val connectionState: ConnectionState = ConnectionState.Disconnected,
@@ -103,20 +104,22 @@ class OverviewViewModel(
 
     private fun observeConnectionAndEvents() {
         viewModelScope.launch {
-            var prevState: ConnectionState = _uiState.value.connectionState
+            var prevStableState: ConnectionState = _uiState.value.connectionState
             statusRepo.connectionState.collect { conn ->
                 _uiState.update { it.copy(connectionState = conn) }
                 val upgradedToDirect =
                     conn is ConnectionState.Connected && !conn.isOfflineFallback &&
                         (
-                            (prevState as? ConnectionState.Connected)?.isOfflineFallback == true ||
-                                prevState is ConnectionState.Disconnected ||
-                                prevState is ConnectionState.Error
+                            (prevStableState as? ConnectionState.Connected)?.isOfflineFallback == true ||
+                                prevStableState is ConnectionState.Disconnected ||
+                                prevStableState is ConnectionState.Error
                             )
-                prevState = conn
-                if (upgradedToDirect && _uiState.value.status == null ||
-                    (upgradedToDirect && _uiState.value.errorMessage != null) ||
-                    (upgradedToDirect && (_uiState.value.status?.coreState != CoreState.RUNNING))
+                if (conn !is ConnectionState.Connecting) {
+                    prevStableState = conn
+                }
+                if (upgradedToDirect && (_uiState.value.status == null ||
+                        _uiState.value.errorMessage != null ||
+                        _uiState.value.status?.coreState != CoreState.RUNNING)
                 ) {
                     refresh()
                 }
@@ -157,9 +160,7 @@ class OverviewViewModel(
                         }
                     }
                     is DaemonEventPayload.CoreRolledBack -> {
-                        val fromLabel = formatCoreEngineLabel(payload.from)
-                        val toLabel = formatCoreEngineLabel(payload.to)
-                        _messages.trySend("内核 $fromLabel 异常，已自动回滚至 $toLabel：${payload.reason}")
+                        // 回滚提示统一由 DiagnosticsViewModel 负责去重展示，总览仅同步刷新状态
                         refresh()
                     }
                     else -> Unit
@@ -255,6 +256,10 @@ class OverviewViewModel(
         val current = _uiState.value
         if (!current.isRunning) {
             _messages.trySend("请先开启代理服务")
+            return
+        }
+        if (current.activeMethod == ProxyMethodOption.TUN || current.status?.gateState == GateState.UNKNOWN) {
+            _messages.trySend("当前 TUN 模式不支持暂停直连门控，请使用总开关启停")
             return
         }
         val targetArmed = !current.isGateArmed
@@ -370,40 +375,47 @@ class OverviewViewModel(
         }
     }
 
+    private val connectivityProbeMutex = Mutex()
+
     private suspend fun runConnectivityProbeOnce() {
         val repo = connectivityRepo ?: return
-        val snapshot = _uiState.value
-        val useCore = snapshot.isRunning
-        lastConnectivityUsedCore = useCore
-        val exitProxy = snapshot.primaryGroupName?.takeIf { it.isNotBlank() }
-            ?: snapshot.primaryNodeName?.takeIf { it.isNotBlank() }
-        val directProxy = snapshot.directProxyName
-
-        _uiState.update { st ->
-            st.copy(connectivityProbes = st.connectivityProbes.map { it.copy(isTesting = true) })
-        }
+        if (!connectivityProbeMutex.tryLock()) return
         try {
-            repo.probeAll(
-                primaryProxyName = exitProxy,
-                directProxyName = directProxy,
-                coreRunning = useCore,
-            ) { target, delayMs ->
+            val snapshot = _uiState.value
+            val useCore = snapshot.isRunning
+            lastConnectivityUsedCore = useCore
+            val exitProxy = snapshot.primaryGroupName?.takeIf { it.isNotBlank() }
+                ?: snapshot.primaryNodeName?.takeIf { it.isNotBlank() }
+            val directProxy = snapshot.directProxyName
+
+            _uiState.update { st ->
+                st.copy(connectivityProbes = st.connectivityProbes.map { it.copy(isTesting = true) })
+            }
+            try {
+                repo.probeAll(
+                    primaryProxyName = exitProxy,
+                    directProxyName = directProxy,
+                    coreRunning = useCore,
+                ) { target, delayMs ->
+                    _uiState.update { st ->
+                        st.copy(
+                            connectivityProbes = st.connectivityProbes.map { item ->
+                                if (item.target == target) {
+                                    item.copy(delayMs = delayMs, isTesting = false)
+                                } else {
+                                    item
+                                }
+                            },
+                        )
+                    }
+                }
+            } finally {
                 _uiState.update { st ->
-                    st.copy(
-                        connectivityProbes = st.connectivityProbes.map { item ->
-                            if (item.target == target) {
-                                item.copy(delayMs = delayMs, isTesting = false)
-                            } else {
-                                item
-                            }
-                        },
-                    )
+                    st.copy(connectivityProbes = st.connectivityProbes.map { it.copy(isTesting = false) })
                 }
             }
         } finally {
-            _uiState.update { st ->
-                st.copy(connectivityProbes = st.connectivityProbes.map { it.copy(isTesting = false) })
-            }
+            connectivityProbeMutex.unlock()
         }
     }
 
@@ -436,7 +448,7 @@ class OverviewViewModel(
         if (_uiState.value.busyLabel != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(busyLabel = label, errorMessage = null) }
-            runCatching { block() }.onFailure { err ->
+            runSuspendCatching { block() }.onFailure { err ->
                 val msg = err.message ?: "操作执行失败"
                 _uiState.update { it.copy(errorMessage = msg) }
                 _messages.trySend(msg)

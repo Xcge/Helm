@@ -412,13 +412,17 @@ impl ConfigTxManager {
     }
 
     fn create_snapshot(&self, reason: Option<String>) -> Result<String, TxError> {
-        fs::create_dir_all(&self.snapshot_dir)?;
+        self.ensure_snapshot_dir_hardened()?;
+        let snap_mode = self.file_mode.unwrap_or(0o640);
+        let snap_gid = self.file_gid.or(Some(NET_ADMIN_GID));
+
         let bytes = fs::read(&self.target_path)?;
         let snapshot_id = generate_id("snap");
         let created_ts_ms = now_unix_ms();
 
         let data_path = self.snapshot_data_path(&snapshot_id);
         write_and_fsync(&data_path, &bytes)?;
+        harden_file_permissions(&data_path, snap_mode, snap_gid);
 
         let meta = SnapshotMeta {
             snapshot_id: snapshot_id.clone(),
@@ -427,11 +431,25 @@ impl ConfigTxManager {
             sha256: sha256_hex(&bytes),
             reason,
         };
+        let meta_path = self.snapshot_meta_path(&snapshot_id);
         let meta_bytes = serde_json::to_vec_pretty(&meta)?;
-        write_and_fsync(&self.snapshot_meta_path(&snapshot_id), &meta_bytes)?;
+        write_and_fsync(&meta_path, &meta_bytes)?;
+        harden_file_permissions(&meta_path, snap_mode, snap_gid);
         sync_dir(&self.snapshot_dir)?;
 
         Ok(snapshot_id)
+    }
+
+    fn ensure_snapshot_dir_hardened(&self) -> Result<(), TxError> {
+        fs::create_dir_all(&self.snapshot_dir)?;
+        let snap_gid = self.file_gid.or(Some(NET_ADMIN_GID));
+        if let Some(parent) = self.snapshot_dir.parent() {
+            if parent.file_name().and_then(|n| n.to_str()) == Some(".snapshots") {
+                harden_dir_permissions(parent, 0o750, snap_gid);
+            }
+        }
+        harden_dir_permissions(&self.snapshot_dir, 0o750, snap_gid);
+        Ok(())
     }
 
     fn prune_snapshots(&self) -> Result<(), TxError> {
@@ -464,7 +482,7 @@ impl ConfigTxManager {
 
     /// 跨进程事务独占锁（内核 `flock`），防止 CLI 与 `helmd` 并发修改同一配置或快照目录。
     fn acquire_tx_lock(&self) -> Result<TxLockGuard, TxError> {
-        fs::create_dir_all(&self.snapshot_dir)?;
+        self.ensure_snapshot_dir_hardened()?;
         let lock_path = self.snapshot_dir.join(".tx.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -472,6 +490,7 @@ impl ConfigTxManager {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
+        harden_file_permissions(&lock_path, 0o640, self.file_gid.or(Some(NET_ADMIN_GID)));
         flock(&file, FlockOperation::LockExclusive)
             .map_err(|e| TxError::Io(std::io::Error::from(e)))?;
         Ok(TxLockGuard(file))
@@ -718,6 +737,21 @@ mod tests {
         .expect("提交应成功");
         let mode_after_apply = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode_after_apply, 0o640);
+        let snap_dir_mode = fs::metadata(&snaps).unwrap().permissions().mode() & 0o777;
+        assert_eq!(snap_dir_mode, 0o750);
+        let latest_snap = mgr.list_snapshots().unwrap().into_iter().next().unwrap();
+        let bak_mode = fs::metadata(snaps.join(format!("{}.bak", latest_snap.snapshot_id)))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let meta_mode = fs::metadata(snaps.join(format!("{}.meta.json", latest_snap.snapshot_id)))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(bak_mode, 0o640);
+        assert_eq!(meta_mode, 0o640);
 
         mgr.rollback(None).expect("回滚应成功");
         let mode_after_rb = fs::metadata(&target).unwrap().permissions().mode() & 0o777;

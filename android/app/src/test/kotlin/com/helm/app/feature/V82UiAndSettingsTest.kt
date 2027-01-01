@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -629,6 +630,436 @@ class V82UiAndSettingsTest {
         assertTrue(vm.uiState.value.activeConnections.all { it.source.label == "热点设备 · 5B:55" })
 
         client.disconnect()
+    }
+
+    @Test
+    fun enrollIpcWhitelistFailureExposesValidationAlertWithoutEditorOpenAndClearsOnDismiss() = runBlocking {
+        val server = FakePipeServer(TransportMode.UDS_DIRECT) { req, send ->
+            when (req.method) {
+                "hello" -> send("""{"v":1,"id":${req.id},"result":{"proto_ver":1,"daemon_ver":"8.2.0","caps":["tx_config"]}}""")
+                "config.get" -> send(
+                    """{"v":1,"id":${req.id},"error":{"code":"E_UNAUTHORIZED","message":"权限不足，需先通过 Root 写入白名单"}}""",
+                )
+            }
+        }
+        val client = HelmRpcClient(
+            primaryFactory = { server.openConnection() },
+            fallbackFactory = null,
+            ioDispatcher = Dispatchers.IO,
+        )
+        val vm = ConfigViewModel(ConfigRepository(client, MihomoGateway(client)))
+
+        // 模拟在「安全与授权」页点击一键绑定免 Root（此时编辑页处于关闭状态）
+        vm.enrollIpcWhitelist()
+        waitUntil { !vm.uiState.value.isWhitelistBusy && vm.uiState.value.validationAlert != null }
+        val alert = vm.uiState.value.validationAlert
+        assertNotNull(alert)
+        assertEquals("写入授权白名单失败", alert!!.title)
+        assertTrue(alert.detail.contains("权限不足") || alert.detail.isNotBlank())
+        assertEquals(
+            "原配置未受损，请检查原因后重试",
+            com.helm.app.feature.config.validationAlertSubtitle(hasDraft = false),
+        )
+        assertEquals(
+            "原配置未受损，已保留当前草稿供修改",
+            com.helm.app.feature.config.validationAlertSubtitle(hasDraft = true),
+        )
+
+        // 关闭弹窗后必须彻底清空，不再残留成后续编辑页的幽灵弹窗
+        vm.dismissValidationAlert()
+        assertNull(vm.uiState.value.validationAlert)
+
+        client.disconnect()
+        client.close()
+    }
+
+    @Test
+    fun subscriptionPatcherHandlesHashFragmentsHealthCheckUrlAndGroupIndentExit() {
+        val subBlock = """
+            proxy-providers:
+              "1.主要地址":
+                <<: *p
+                health-check:
+                  enable: true
+                  url: https://www.gstatic.com/generate_204
+                url: https://airport.example/sub?token=abc#MyAirport # 行尾注释
+              "2.备用地址":
+                <<: *p
+                health-check:
+                  url: "https://cp.cloudflare.com/generate_204"
+                url: "https://backup.example/sub#TeamB" # 备注
+              "3.额外地址":
+                url: "${SubscriptionSettingsPatcher.DEFAULT_SUB_PLACEHOLDER}"
+        """.trimIndent() + "\n"
+
+        val parsed = SubscriptionSettingsPatcher.parseSubscriptionsFromSubBlock(subBlock)
+        assertEquals("https://airport.example/sub?token=abc#MyAirport", parsed.mainUrl)
+        assertEquals("https://backup.example/sub#TeamB", parsed.backupUrl)
+        assertEquals("", parsed.extraUrl)
+
+        val patched = SubscriptionSettingsPatcher.patchSubscriptionsInSubBlock(
+            subBlock = subBlock,
+            mainUrl = "https://new.example/sub?k=1#MainNode",
+            backupUrl = "https://new.example/line1\nline2",
+            extraUrl = "",
+        )
+        // health-check.url 必须完好无损，不被误改
+        assertTrue(patched.contains("      url: https://www.gstatic.com/generate_204"))
+        assertTrue(patched.contains("      url: \"https://cp.cloudflare.com/generate_204\""))
+        // 含 #fragment 与行尾注释保留，\n 被转义防破坏 YAML
+        assertTrue(patched.contains("    url: \"https://new.example/sub?k=1#MainNode\" # 行尾注释"))
+        assertTrue(patched.contains("    url: \"https://new.example/line1\\nline2\" # 备注"))
+        val reparsed = SubscriptionSettingsPatcher.parseSubscriptionsFromSubBlock(patched)
+        assertEquals("https://new.example/sub?k=1#MainNode", reparsed.mainUrl)
+        assertEquals("https://new.example/line1\nline2", reparsed.backupUrl)
+
+        // 脱敏导出仅替换 provider 首级 url，保留 health-check.url
+        val redacted = SubscriptionSettingsPatcher.redactClashSubscriptions(patched)
+        assertFalse(redacted.contains("https://new.example/sub?k=1#MainNode"))
+        assertTrue(redacted.contains("https://www.gstatic.com/generate_204"))
+        assertTrue(redacted.contains("https://cp.cloudflare.com/generate_204"))
+        assertTrue(redacted.contains("    url: \"${SubscriptionSettingsPatcher.REDACTED_SUB_PLACEHOLDER}\" # 行尾注释"))
+
+        // 订阅更新组为最后一个组且后续紧跟顶层 rules:（indent < groupIndent），不得误匹配后面块
+        val tailGroupYaml = """
+            proxy-groups:
+              - name: 订阅更新
+                type: select
+            rules:
+              - MATCH,DIRECT
+            other:
+              proxies:
+                - A
+                - B
+        """.trimIndent() + "\n"
+        assertFalse(SubscriptionSettingsPatcher.parseSubUpdateViaProxy(tailGroupYaml))
+        assertEquals(tailGroupYaml, SubscriptionSettingsPatcher.patchSubUpdateViaProxy(tailGroupYaml, viaProxy = true))
+    }
+
+    @Test
+    fun diagnosticsStatusSummaryAuditFindingsAndRepairRefreshWorkAccurately() = runBlocking {
+        // 1. 状态卡综合判定覆盖离线兜底、防火墙失败、已停止、巡检异常与正常
+        val offline = com.helm.app.feature.diagnostics.resolveDiagnosticsStatusSummary(
+            isOfflineFallback = true,
+            runtimeStatus = null,
+            fwCheck = null,
+        )
+        assertEquals("离线兜底", offline.title)
+
+        val stoppedStatus = com.helm.app.core.proto.StatusSnapshot(
+            daemonVer = "8.2.0",
+            daemonPid = 1,
+            uptimeSecs = 10,
+            coreState = com.helm.app.core.proto.CoreState.STOPPED,
+            firewallPhase = com.helm.app.core.proto.FirewallPhase.STOPPED,
+            gateState = com.helm.app.core.proto.GateState.UNKNOWN,
+            proxyMethod = "TPROXY",
+            proxyMode = "blacklist",
+            ipv6Enabled = true,
+            wifiBypassed = false,
+            manualMode = false,
+            moduleDisabled = false,
+        )
+        assertEquals(
+            "已停止",
+            com.helm.app.feature.diagnostics.resolveDiagnosticsStatusSummary(false, stoppedStatus, null).title,
+        )
+        assertEquals(
+            "防火墙异常",
+            com.helm.app.feature.diagnostics.resolveDiagnosticsStatusSummary(
+                false,
+                stoppedStatus.copy(firewallPhase = com.helm.app.core.proto.FirewallPhase.FAILED),
+                null,
+            ).title,
+        )
+        val brokenCheck = com.helm.app.core.proto.FirewallCheckResult(
+            ok = false,
+            phase = com.helm.app.core.proto.FirewallPhase.READY,
+            gate = com.helm.app.core.proto.GateState.ARMED,
+            issues = listOf("ip-rule-2024", "box-local"),
+            elapsedMs = 12,
+        )
+        assertEquals(
+            "异常 2 项",
+            com.helm.app.feature.diagnostics.resolveDiagnosticsStatusSummary(
+                false,
+                stoppedStatus.copy(
+                    coreState = com.helm.app.core.proto.CoreState.RUNNING,
+                    firewallPhase = com.helm.app.core.proto.FirewallPhase.READY,
+                ),
+                brokenCheck,
+            ).title,
+        )
+
+        // 2. 安全审计 helmdWarnings 必须映射为 .message（非 data class toString）
+        val audit = com.helm.app.core.proto.ConfigAuditResult(
+            ok = true,
+            portMismatches = emptyList(),
+            clashFindings = emptyList(),
+            helmdWarnings = listOf(
+                com.helm.app.core.proto.ConfigAuditWarning("W_DEMO", "示例安全提醒文案"),
+            ),
+        )
+        val findings = com.helm.app.feature.config.formatAuditFindings(audit)
+        assertEquals(listOf("示例安全提醒文案"), findings)
+
+        // 3. runFirewallRepair 成功后同步刷新 fwCheck 与 runtimeStatus；切核异常写入 lastCoreSwitchError 而非回滚理由
+        var repaired = false
+        val server = FakePipeServer(TransportMode.UDS_DIRECT) { req, send ->
+            when (req.method) {
+                "hello" -> send("""{"v":1,"id":${req.id},"result":{"proto_ver":1,"daemon_ver":"8.2.0","caps":["core_switch"]}}""")
+                "status.get" -> {
+                    val phase = if (repaired) "ready" else "failed"
+                    send("""{"v":1,"id":${req.id},"result":{"daemon_ver":"8.2.0","daemon_pid":1,"uptime_secs":10,"core_state":"running","firewall_phase":"$phase","gate_state":"armed","proxy_method":"TPROXY","proxy_mode":"blacklist","ipv6_enabled":true,"wifi_bypassed":false,"manual_mode":false,"module_disabled":false,"core_engine":"mihomo"}}""")
+                }
+                "firewall.check" -> {
+                    val ok = repaired
+                    val phase = if (ok) "ready" else "failed"
+                    val issues = if (ok) "[]" else """["ip-rule-2024"]"""
+                    send("""{"v":1,"id":${req.id},"result":{"ok":$ok,"phase":"$phase","gate":"armed","issues":$issues,"elapsed_ms":8}}""")
+                }
+                "firewall.repair" -> {
+                    repaired = true
+                    send("""{"v":1,"id":${req.id},"result":{"repaired":true,"ok":true,"phase":"ready","gate":"armed","issues_before":["ip-rule-2024"],"warnings":[],"elapsed_ms":35}}""")
+                }
+                "core.engines" -> send("""{"v":1,"id":${req.id},"result":{"active_engine":"mihomo","switch_state":"idle","engines":[{"engine":"mihomo","bin_path":"/bin/clash","available":true,"active":true,"version":"1.0"},{"engine":"meow","bin_path":"/bin/meow","available":true,"active":false,"version":"0.34.2"}]}}""")
+                "core.switch" -> send("""{"v":1,"id":${req.id},"error":{"code":"E_LOCK_BUSY","message":"另一个切换正在进行"}}""")
+            }
+        }
+        val client = HelmRpcClient(
+            primaryFactory = { server.openConnection() },
+            fallbackFactory = null,
+            ioDispatcher = Dispatchers.IO,
+        )
+        client.ensureConnected()
+        val diagVm = com.helm.app.feature.diagnostics.DiagnosticsViewModel(
+            statusRepo = StatusRepository(client),
+            diagRepo = com.helm.app.data.DiagnosticsRepository(client, MihomoGateway(client)),
+        )
+        diagVm.ensureFirewallChecked()
+        waitUntil { diagVm.uiState.value.fwCheck?.ok == false }
+
+        diagVm.runFirewallRepair()
+        waitUntil { diagVm.uiState.value.busyAction == null && diagVm.uiState.value.fwCheck?.ok == true }
+        assertEquals(com.helm.app.core.proto.FirewallPhase.READY, diagVm.uiState.value.runtimeStatus?.firewallPhase)
+
+        // 切核抛出异常时必须写入 lastCoreSwitchError，而 lastCoreRollbackReason 必须保持 null
+        waitUntil { diagVm.uiState.value.isMeowAvailable }
+        diagVm.requestSwitchCore("meow")
+        diagVm.confirmSwitchCore()
+        waitUntil { !diagVm.uiState.value.isSwitchingCore && diagVm.uiState.value.lastCoreSwitchError != null }
+        assertNull(diagVm.uiState.value.lastCoreRollbackReason)
+        assertTrue(diagVm.uiState.value.lastCoreSwitchError!!.contains("切换正在进行"))
+
+        client.disconnect()
+        client.close()
+    }
+
+    @Test
+    fun networkPolicyUsesLatestShaCallsBypassDisableAndRollsBackOnFailure() = runBlocking {
+        val helmdToml = AtomicReference(
+            """
+            [network_control]
+            enable = true
+            bypass_via_iptables = true
+            enable_cellular_proxy = true
+            enable_wifi_proxy = true
+            enable_ssid_filter = true
+            enable_mac_filter = false
+            wifi_list_mode = "blacklist"
+            blacklist_wifi_ssids = []
+            whitelist_wifi_ssids = []
+            blacklist_wifi_macs = []
+            whitelist_wifi_macs = []
+
+            [hotspot]
+            enable_ap_proxy = true
+            enable_usb_proxy = true
+            enable_bt_proxy = false
+            tether_offload = false
+            ap_bypass_dns = "223.5.5.5"
+
+            [routing]
+            bypass_ike_natt = false
+            """.trimIndent() + "\n",
+        )
+        val serverSha = AtomicReference("sha_v1")
+        val receivedExpectedShas = CopyOnWriteArrayList<String?>()
+        val fwActions = CopyOnWriteArrayList<String>()
+        var failNextApply = false
+
+        val server = FakePipeServer(TransportMode.UDS_DIRECT) { req, send ->
+            when (req.method) {
+                "hello" -> send("""{"v":1,"id":${req.id},"result":{"proto_ver":1,"daemon_ver":"8.2.0","caps":["tx_config"]}}""")
+                "network.wifi_status" -> send("""{"v":1,"id":${req.id},"result":{"connected":true,"ssid":"HomeWiFi","bssid":"aa:bb:cc:dd:ee:ff","wifi_bypassed":true,"network_control_enabled":true}}""")
+                "status.get" -> send("""{"v":1,"id":${req.id},"result":{"daemon_ver":"8.2.0","daemon_pid":1,"uptime_secs":10,"core_state":"running","firewall_phase":"ready","gate_state":"armed","proxy_method":"TPROXY","proxy_mode":"blacklist","ipv6_enabled":true,"wifi_bypassed":true,"manual_mode":false,"module_disabled":false}}""")
+                "config.get" -> {
+                    val escaped = JsonPrimitive(helmdToml.get()).toString()
+                    send("""{"v":1,"id":${req.id},"result":{"target":"helmd","content":$escaped,"sha256":"${serverSha.get()}"}}""")
+                }
+                "config.tx_apply" -> {
+                    val p = HelmJson.decodeFromJsonElement(ConfigTxApplyParams.serializer(), req.params!!)
+                    receivedExpectedShas.add(p.expectedSha256)
+                    if (failNextApply) {
+                        send("""{"v":1,"id":${req.id},"error":{"code":"E_INTERNAL","message":"模拟写入失败"}}""")
+                    } else if (p.expectedSha256 != serverSha.get()) {
+                        send("""{"v":1,"id":${req.id},"error":{"code":"E_CONFLICT","message":"sha256 不匹配"}}""")
+                    } else {
+                        helmdToml.set(p.content)
+                        serverSha.set("sha_v3")
+                        send("""{"v":1,"id":${req.id},"result":{"tx_id":"tx_1","status":"committed","warnings":[]}}""")
+                    }
+                }
+                "firewall.bypass_disable" -> {
+                    fwActions.add("bypass_disable")
+                    send("""{"v":1,"id":${req.id},"result":{"ok":true}}""")
+                }
+                "firewall.renew" -> {
+                    fwActions.add("renew")
+                    send("""{"v":1,"id":${req.id},"result":{"ok":true}}""")
+                }
+            }
+        }
+        val client = HelmRpcClient(
+            primaryFactory = { server.openConnection() },
+            fallbackFactory = null,
+            ioDispatcher = Dispatchers.IO,
+        )
+        val gateway = MihomoGateway(client)
+        val vm = RulesViewModel(
+            appFilterRepo = AppFilterRepository(client, InstalledAppProvider { emptyMap() }),
+            configRepo = ConfigRepository(client, gateway),
+            statusRepo = StatusRepository(client),
+            dynamicRuleRepo = DynamicRuleRepository(client, gateway, InMemoryHotspotAliasStore()),
+        )
+
+        vm.loadWifiAndHotspot()
+        waitUntil { !vm.uiState.value.isLoading && vm.uiState.value.policy.sha256 == "sha_v1" }
+
+        // 模拟别处修改了 helmd.toml 导致远端 sha 变为 sha_v2，此处关闭 wifiControlEnable 仍应使用最新 current.sha256 且调 bypass_disable
+        serverSha.set("sha_v2")
+        vm.updateAndSavePolicy { it.copy(wifiControlEnable = false) }
+        waitUntil { vm.uiState.value.busyAction == null && vm.uiState.value.policy.sha256 == "sha_v3" }
+        assertEquals(listOf("sha_v2"), receivedExpectedShas)
+        assertTrue(fwActions.contains("bypass_disable"))
+        assertFalse(vm.uiState.value.policy.wifiControlEnable)
+
+        // 保存失败时必须自动回滚回 previousPolicy
+        failNextApply = true
+        vm.updateAndSavePolicy { it.copy(bypassIkeNatt = true) }
+        waitUntil { vm.uiState.value.busyAction == null }
+        assertFalse("保存失败后本地开关必须回滚", vm.uiState.value.policy.bypassIkeNatt)
+
+        client.disconnect()
+        client.close()
+    }
+
+    @Test
+    fun overviewTunGateIsBlockedAndProxySingleDelayPropagatesCancellation() = runBlocking {
+        val server = FakePipeServer(TransportMode.UDS_DIRECT) { req, send ->
+            when (req.method) {
+                "hello" -> send("""{"v":1,"id":${req.id},"result":{"proto_ver":1,"daemon_ver":"8.2.0","caps":[]}}""")
+                "events.subscribe" -> send("""{"v":1,"id":${req.id},"result":{"subscribed":true}}""")
+                "status.get" -> send("""{"v":1,"id":${req.id},"result":{"daemon_ver":"8.2.0","daemon_pid":1,"uptime_secs":120,"core_state":"running","firewall_phase":"ready","gate_state":"unknown","proxy_method":"TPROXY","proxy_mode":"core","ipv6_enabled":true,"wifi_bypassed":false,"manual_mode":false,"module_disabled":false,"core_engine":"mihomo"}}""")
+                "network.wifi_status" -> send("""{"v":1,"id":${req.id},"result":{"connected":false,"wifi_bypassed":false,"network_control_enabled":false}}""")
+                "config.get" -> send("""{"v":1,"id":${req.id},"result":{"target":"helmd","content":"[network_control]\nenable = false\n","sha256":"s1"}}""")
+                "mihomo.proxy_http" -> {
+                    val p = HelmJson.decodeFromJsonElement(MihomoProxyHttpParams.serializer(), req.params!!)
+                    when {
+                        p.path.contains("/delay") -> {
+                            // 故意不回复，让测速 RPC 保持挂起等待调用方取消协程
+                        }
+                        p.path.startsWith("/configs") -> {
+                            send("""{"v":1,"id":${req.id},"result":{"status":200,"body":"{\"mode\":\"rule\"}"}}""")
+                        }
+                        p.path.startsWith("/providers/proxies") -> {
+                            send("""{"v":1,"id":${req.id},"result":{"status":200,"body":"{\"providers\":{}}"}}""")
+                        }
+                        else -> {
+                            send("""{"v":1,"id":${req.id},"result":{"status":200,"body":"{\"proxies\":{}}"}}""")
+                        }
+                    }
+                }
+            }
+        }
+        val client = HelmRpcClient(
+            primaryFactory = { server.openConnection() },
+            fallbackFactory = null,
+            ioDispatcher = Dispatchers.IO,
+        )
+        val statusRepo = StatusRepository(client)
+        val proxyRepo = com.helm.app.data.ProxyRepository(MihomoGateway(client))
+        val overviewVm = com.helm.app.feature.overview.OverviewViewModel(statusRepo, proxyRepo)
+
+        waitUntil { overviewVm.uiState.value.status != null && !overviewVm.uiState.value.isLoading }
+        assertEquals(ProxyMethodOption.TUN, overviewVm.uiState.value.activeMethod)
+
+        // TUN 模式下点击 toggleGate 不得发 RPC 也不得进入 busy 状态
+        overviewVm.toggleGate()
+        assertNull(overviewVm.uiState.value.busyLabel)
+
+        // 取消 testSingleNode 协程必须放行 CancellationException，不得把节点误写成 -1 写进 delayCache
+        val job = launch(Dispatchers.IO) {
+            proxyRepo.testSingleNode("HK-01")
+        }
+        delay(80L)
+        job.cancel()
+        job.join()
+        assertNull("取消测速不得把正常节点误写为 -1", proxyRepo.delayCache.value["HK-01"])
+
+        client.disconnect()
+        client.close()
+    }
+
+    @Test
+    fun updateAllProvidersSkipsUnsetPlaceholderProvidersWithoutFailing() = runBlocking {
+        val server = FakePipeServer(TransportMode.UDS_DIRECT) { req, send ->
+            when (req.method) {
+                "hello" -> send("""{"v":1,"id":${req.id},"result":{"proto_ver":1,"daemon_ver":"8.2.0","caps":["mihomo_proxy"]}}""")
+                "mihomo.proxy_http" -> {
+                    val p = HelmJson.decodeFromJsonElement(
+                        com.helm.app.core.proto.MihomoProxyHttpParams.serializer(),
+                        req.params!!,
+                    )
+                    when {
+                        p.method == "GET" && p.path == "/providers/proxies" -> {
+                            val body = """
+                                {
+                                  "providers": {
+                                    "2.备用地址": {"name":"2.备用地址","type":"Proxy","vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":[]},
+                                    "1.主要地址": {"name":"1.主要地址","type":"Proxy","vehicleType":"HTTP","updatedAt":"2027-01-01T21:00:00+08:00","proxies":[{"name":"JP-01","type":"Shadowsocks"}]},
+                                    "3.额外地址": {"name":"3.额外地址","type":"Proxy","vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":[]}
+                                  }
+                                }
+                            """.trimIndent()
+                            val escaped = JsonPrimitive(body).toString()
+                            send("""{"v":1,"id":${req.id},"result":{"status":200,"headers":{},"body":$escaped}}""")
+                        }
+                        p.method == "PUT" && p.path.contains("1.") -> {
+                            send("""{"v":1,"id":${req.id},"result":{"status":204,"headers":{},"body":""}}""")
+                        }
+                        p.method == "PUT" -> {
+                            val errBody = JsonPrimitive("""{"message":"Proxy provider refresh failed"}""").toString()
+                            send("""{"v":1,"id":${req.id},"result":{"status":503,"headers":{},"body":$errBody}}""")
+                        }
+                    }
+                }
+            }
+        }
+        val client = HelmRpcClient(
+            primaryFactory = { server.openConnection() },
+            fallbackFactory = null,
+            ioDispatcher = Dispatchers.IO,
+        )
+        val proxyRepo = com.helm.app.data.ProxyRepository(MihomoGateway(client))
+        val summary = proxyRepo.updateAllProviders()
+        assertEquals(3, summary.total)
+        assertEquals(1, summary.succeeded)
+        assertTrue(summary.activeFailedNames.isEmpty())
+        assertEquals(listOf("2.备用地址", "3.额外地址"), summary.skippedEmptyNames)
+
+        client.disconnect()
+        client.close()
     }
 
     private suspend fun waitUntil(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {

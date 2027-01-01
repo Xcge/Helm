@@ -12,7 +12,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use thiserror::Error;
 
 use crate::inspect::RouteRuleSnapshot;
-use crate::plan::{IpFamily, FWMARK_PAIR_DEC, ROUTE_TABLE_ID};
+use crate::plan::{IpFamily, FWMARK_PAIR_DEC, ROUTE_TABLE_ID, TUN_BYPASS_FWMARK_HEX};
 
 const SYS_IPTABLES: &str = "/system/bin/iptables";
 const SYS_IP6TABLES: &str = "/system/bin/ip6tables";
@@ -71,7 +71,7 @@ impl FirewallBackend for IptablesRestoreBackend {
             IpFamily::V6 => SYS_IP6TABLES_RESTORE,
         };
         let mut child = Command::new(bin)
-            .args(["--noflush", "--wait"])
+            .args(["--noflush", "--wait=20"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -92,7 +92,7 @@ impl FirewallBackend for IptablesRestoreBackend {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(NetError::CommandFailed {
-                cmd: format!("{bin} --noflush --wait"),
+                cmd: format!("{bin} --noflush --wait=20"),
                 message: if stderr.is_empty() {
                     format!("exit={}", output.status)
                 } else {
@@ -487,32 +487,17 @@ impl SysNetOps for AndroidSysOps {
 
     fn disable_ipv6_interfaces(&self, ap_list: &[String], exclude: &[String]) -> Vec<String> {
         let _ = fs::write("/proc/sys/net/ipv6/conf/default/disable_ipv6", "0");
-        let mut disabled = Vec::new();
-        let Ok(entries) = fs::read_dir("/proc/sys/net/ipv6/conf") else {
-            return disabled;
-        };
-
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if matches!(name.as_str(), "all" | "default" | "lo" | "self") {
-                continue;
-            }
-            if !matches_ipv6_target_iface(&name, ap_list) || matches_any_glob(&name, exclude) {
-                continue;
-            }
-            let addr_out = run_stdout_lossy(SYS_IP, &["-6", "addr", "show", &name]);
-            if !addr_out.contains("scope global") {
-                continue;
-            }
-            let _ = Command::new(SYS_NDC)
-                .args(["interface", "ipv6", &name, "disable"])
-                .status();
-            let dir = entry.path();
-            let _ = fs::write(dir.join("disable_ipv6"), "1");
-            let _ = fs::write(dir.join("accept_ra"), "0");
-            disabled.push(name);
-        }
-        disabled
+        disable_ipv6_interfaces_in(
+            Path::new("/proc/sys/net/ipv6/conf"),
+            ap_list,
+            exclude,
+            |name| run_stdout_lossy(SYS_IP, &["-6", "addr", "show", name]).contains("scope global"),
+            |name| {
+                let _ = Command::new(SYS_NDC)
+                    .args(["interface", "ipv6", name, "disable"])
+                    .status();
+            },
+        )
     }
 
     fn restore_ipv6_interfaces(
@@ -522,55 +507,18 @@ impl SysNetOps for AndroidSysOps {
         tracked: &[String],
         full_ndc_reset: bool,
     ) -> Vec<String> {
-        let _ = fs::write("/proc/sys/net/ipv6/conf/all/disable_ipv6", "0");
-        let _ = fs::write("/proc/sys/net/ipv6/conf/default/disable_ipv6", "0");
-        let _ = fs::write("/proc/sys/net/ipv6/conf/all/accept_ra", "2");
-        let _ = fs::write("/proc/sys/net/ipv6/conf/default/accept_ra", "2");
-
-        let mut restored = Vec::new();
-        let Ok(entries) = fs::read_dir("/proc/sys/net/ipv6/conf") else {
-            return restored;
-        };
-
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if matches!(name.as_str(), "all" | "default" | "lo" | "self") {
-                continue;
-            }
-            if matches_any_glob(&name, exclude) {
-                continue;
-            }
-            let is_tracked = tracked.iter().any(|t| t == &name);
-            let is_target = matches_ipv6_target_iface(&name, ap_list);
-            if !is_tracked && !is_target {
-                continue;
-            }
-
-            let dir = entry.path();
-            let accept_ra_zero = fs::read_to_string(dir.join("accept_ra"))
-                .map(|s| s.trim() == "0")
-                .unwrap_or(false);
-            if !is_tracked && !accept_ra_zero && !full_ndc_reset {
-                continue;
-            }
-
-            if full_ndc_reset {
+        let restored = restore_ipv6_interfaces_in(
+            Path::new("/proc/sys/net/ipv6/conf"),
+            ap_list,
+            exclude,
+            tracked,
+            full_ndc_reset,
+            |name| {
                 let _ = Command::new(SYS_NDC)
-                    .args(["interface", "ipv6", &name, "disable"])
+                    .args(["interface", "ipv6", name, "enable"])
                     .status();
-            }
-            let _ = fs::write(dir.join("disable_ipv6"), "0");
-            let _ = fs::write(dir.join("accept_ra"), "2");
-            let _ = fs::write(dir.join("router_solicitations"), "2");
-            if full_ndc_reset {
-                let _ = fs::write(dir.join("autoconf"), "0");
-                let _ = fs::write(dir.join("autoconf"), "1");
-                let _ = Command::new(SYS_NDC)
-                    .args(["interface", "ipv6", &name, "enable"])
-                    .status();
-            }
-            restored.push(name);
-        }
+            },
+        );
 
         let _ = Command::new(SYS_IP)
             .args(["-6", "route", "flush", "cache"])
@@ -635,6 +583,14 @@ pub(crate) fn build_tun_forward_commands(
             "5010",
         ],
         &["iif", tun_dev, "goto", "6000", "pref", "5020"],
+        &[
+            "fwmark",
+            TUN_BYPASS_FWMARK_HEX,
+            "goto",
+            "6000",
+            "pref",
+            "5025",
+        ],
         &["from", "10.0.0.0/8", "lookup", route_table, "pref", "5030"],
         &[
             "from",
@@ -653,18 +609,6 @@ pub(crate) fn build_tun_forward_commands(
             "5050",
         ],
         &["nop", "pref", "6000"],
-        &[
-            "from",
-            "all",
-            "iif",
-            tun_dev,
-            "lookup",
-            "main",
-            "suppress_prefixlength",
-            "0",
-            "pref",
-            "8000",
-        ],
         &["lookup", "main", "pref", "7000"],
     ];
 
@@ -694,7 +638,7 @@ pub(crate) fn build_tun_rule_commands(
     cmds
 }
 
-/// 从 `ip -4 addr show` 输出提取非回环 IPv4 CIDR 列表。
+/// 从 `ip -4 addr show` 输出提取非回环 IPv4 网络前缀列表（`.trunc()` 归一主机位消除同网段重复）。
 pub fn parse_ip_addr_v4(output: &str) -> Vec<Ipv4Net> {
     let mut out = Vec::new();
     for line in output.lines() {
@@ -702,7 +646,7 @@ pub fn parse_ip_addr_v4(output: &str) -> Vec<Ipv4Net> {
         if toks.next() == Some("inet") {
             if let Some(cidr) = toks.next() {
                 if !cidr.starts_with("127.0.0.1") {
-                    if let Ok(net) = cidr.parse::<Ipv4Net>() {
+                    if let Ok(net) = cidr.parse::<Ipv4Net>().map(|n| n.trunc()) {
                         if !out.contains(&net) {
                             out.push(net);
                         }
@@ -714,7 +658,7 @@ pub fn parse_ip_addr_v4(output: &str) -> Vec<Ipv4Net> {
     out
 }
 
-/// 从 `ip -6 addr show` 输出提取非 link-local / 非回环 IPv6 CIDR 列表。
+/// 从 `ip -6 addr show` 输出提取非 link-local / 非回环 IPv6 网络前缀列表（`.trunc()` 消除同 `/64` 重复规则）。
 pub fn parse_ip_addr_v6(output: &str) -> Vec<Ipv6Net> {
     let mut out = Vec::new();
     for line in output.lines() {
@@ -722,7 +666,7 @@ pub fn parse_ip_addr_v6(output: &str) -> Vec<Ipv6Net> {
         if toks.next() == Some("inet6") {
             if let Some(cidr) = toks.next() {
                 if !cidr.starts_with("fe80") && !cidr.starts_with("::1") {
-                    if let Ok(net) = cidr.parse::<Ipv6Net>() {
+                    if let Ok(net) = cidr.parse::<Ipv6Net>().map(|n| n.trunc()) {
                         if !out.contains(&net) {
                             out.push(net);
                         }
@@ -732,6 +676,121 @@ pub fn parse_ip_addr_v6(output: &str) -> Vec<Ipv6Net> {
         }
     }
     out
+}
+
+/// 在指定 `conf_root`（生产为 `/proc/sys/net/ipv6/conf`）精准禁用具备全局 IPv6 的上游接口。
+///
+/// 跳过 `accept_ra == "0"` 的热点 SoftAP / Tethering 下游口（如 `wlan2`）：其下游 IPv6 转发已由
+/// `IPV6_DISABLE_FWD` 阻断，严禁对其写 `disable_ipv6=1` 或破坏原本的 `accept_ra=0`。
+pub(crate) fn disable_ipv6_interfaces_in<H, D>(
+    conf_root: &Path,
+    ap_list: &[String],
+    exclude: &[String],
+    mut has_global_v6: H,
+    mut disable_ndc_ipv6: D,
+) -> Vec<String>
+where
+    H: FnMut(&str) -> bool,
+    D: FnMut(&str),
+{
+    let mut disabled = Vec::new();
+    let Ok(entries) = fs::read_dir(conf_root) else {
+        return disabled;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), "all" | "default" | "lo" | "self") {
+            continue;
+        }
+        if !matches_ipv6_target_iface(&name, ap_list) || matches_any_glob(&name, exclude) {
+            continue;
+        }
+        let dir = entry.path();
+        let accept_ra_zero = fs::read_to_string(dir.join("accept_ra"))
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false);
+        if accept_ra_zero {
+            continue;
+        }
+        if !has_global_v6(&name) {
+            continue;
+        }
+        disable_ndc_ipv6(&name);
+        let _ = fs::write(dir.join("disable_ipv6"), "1");
+        let _ = fs::write(dir.join("accept_ra"), "0");
+        disabled.push(name);
+    }
+
+    disabled
+}
+
+/// 在指定 `conf_root`（生产为 `/proc/sys/net/ipv6/conf`）按 `is_tracked || disable_ipv6 == "1"` 精准恢复 IPv6 接口。
+///
+/// 恢复时序必须严格遵循「先设 `accept_ra=2` / `autoconf=1` / `router_solicitations=3`，再将 `disable_ipv6`
+/// 由 `1` 翻为 `0`（含 `ndc enable`）」，保证 Linux 内核在 `disable_ipv6: 1→0` 瞬间立即发出 ICMPv6 RS，
+/// 使蜂窝数据口（如 `rmnet_data2`）快速重新获取运营商全局 IPv6 前缀。
+pub(crate) fn restore_ipv6_interfaces_in<F>(
+    conf_root: &Path,
+    ap_list: &[String],
+    exclude: &[String],
+    tracked: &[String],
+    full_ndc_reset: bool,
+    mut enable_ndc_ipv6: F,
+) -> Vec<String>
+where
+    F: FnMut(&str),
+{
+    let _ = fs::write(conf_root.join("all/disable_ipv6"), "0");
+    let _ = fs::write(conf_root.join("default/disable_ipv6"), "0");
+    let _ = fs::write(conf_root.join("default/accept_ra"), "2");
+
+    let mut restored = Vec::new();
+    let Ok(entries) = fs::read_dir(conf_root) else {
+        return restored;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), "all" | "default" | "lo" | "self") {
+            continue;
+        }
+        if matches_any_glob(&name, exclude) {
+            continue;
+        }
+        let is_tracked = tracked.iter().any(|t| t == &name);
+        let is_target = matches_ipv6_target_iface(&name, ap_list);
+        if !is_tracked && !is_target {
+            continue;
+        }
+
+        let dir = entry.path();
+        let disable_ipv6_one = fs::read_to_string(dir.join("disable_ipv6"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        if !is_tracked && !disable_ipv6_one {
+            continue;
+        }
+
+        // 先确保处于 disable_ipv6=1 并写齐 accept_ra=2 / autoconf=1 / RS 参数，
+        // 随后通过 ndc enable + disable_ipv6=0 触发内核立即发送 ICMPv6 Router Solicitation
+        if full_ndc_reset && !disable_ipv6_one {
+            let _ = fs::write(dir.join("disable_ipv6"), "1");
+        }
+        let _ = fs::write(dir.join("accept_ra"), "2");
+        let _ = fs::write(dir.join("autoconf"), "1");
+        let _ = fs::write(dir.join("router_solicitations"), "3");
+        let _ = fs::write(dir.join("router_solicitation_interval"), "1");
+        if full_ndc_reset {
+            enable_ndc_ipv6(&name);
+        }
+        let _ = fs::write(dir.join("disable_ipv6"), "0");
+        // 防止部分 ROM 的 ndc enable 改回 accept_ra=1
+        let _ = fs::write(dir.join("accept_ra"), "2");
+        restored.push(name);
+    }
+
+    restored
 }
 
 fn matches_ipv6_target_iface(name: &str, ap_list: &[String]) -> bool {
@@ -848,15 +907,15 @@ mod tests {
 
     #[test]
     fn parses_local_ipv4_and_ipv6_from_ip_addr_show() {
-        let v4 = "    inet 127.0.0.1/8 scope host lo\n    inet 192.168.1.4/24 brd 192.168.1.255 scope global wlan0\n";
-        let v6 = "    inet6 ::1/128 scope host\n    inet6 fe80::1/64 scope link\n    inet6 2409:8a00::4/64 scope global\n";
+        let v4 = "    inet 127.0.0.1/8 scope host lo\n    inet 192.168.1.4/24 brd 192.168.1.255 scope global wlan0\n    inet 192.168.1.99/24 scope global wlan0\n";
+        let v6 = "    inet6 ::1/128 scope host\n    inet6 fe80::1/64 scope link\n    inet6 2409:8a00::4/64 scope global\n    inet6 2409:8a00::88/64 scope global\n";
         assert_eq!(
             parse_ip_addr_v4(v4),
-            vec!["192.168.1.4/24".parse::<Ipv4Net>().unwrap()]
+            vec!["192.168.1.0/24".parse::<Ipv4Net>().unwrap()]
         );
         assert_eq!(
             parse_ip_addr_v6(v6),
-            vec!["2409:8a00::4/64".parse::<Ipv6Net>().unwrap()]
+            vec!["2409:8a00::/64".parse::<Ipv6Net>().unwrap()]
         );
     }
 
@@ -873,6 +932,18 @@ mod tests {
     fn tun_rule_deletion_uses_exact_selectors_and_preserves_third_party_rules() {
         let del_cmds = build_tun_rule_commands("del", "Meta", "2024", true);
         assert_eq!(del_cmds.len(), 11);
+        assert!(del_cmds.iter().any(|c| {
+            c == &vec![
+                "rule",
+                "del",
+                "fwmark",
+                TUN_BYPASS_FWMARK_HEX,
+                "goto",
+                "6000",
+                "pref",
+                "5025",
+            ]
+        }));
 
         // 严禁出现仅按裸优先级删除的命令（例如 ["rule", "del", "pref", "5030"]）
         for cmd in &del_cmds {
@@ -930,5 +1001,110 @@ mod tests {
 
         // Helm 规则全部清空，第三方同优先级规则必须完好无损
         assert_eq!(table, vec![third_party_wg, third_party_custom_v6]);
+    }
+
+    #[test]
+    fn disable_and_restore_ipv6_preserve_wlan2_accept_ra_zero_and_set_ra_before_enable() {
+        let tmp = tempfile::tempdir().expect("创建临时目录");
+        let root = tmp.path();
+        for sub in ["all", "default", "wlan2", "rmnet_data2", "wlan0"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        // 真机热点 AP 口 wlan2：disable_ipv6=0 且 accept_ra=0（带 Tethering 分配的全局 IPv6）
+        fs::write(root.join("wlan2/disable_ipv6"), "0\n").unwrap();
+        fs::write(root.join("wlan2/accept_ra"), "0\n").unwrap();
+        // 正常蜂窝上游口 rmnet_data2：disable_ipv6=0 且 accept_ra=2
+        fs::write(root.join("rmnet_data2/disable_ipv6"), "0\n").unwrap();
+        fs::write(root.join("rmnet_data2/accept_ra"), "2\n").unwrap();
+        // 正常已启用 IPv6 的 wlan0（无全局地址）
+        fs::write(root.join("wlan0/disable_ipv6"), "0\n").unwrap();
+        fs::write(root.join("wlan0/accept_ra"), "2\n").unwrap();
+
+        let ap_list = vec!["wlan+".to_string(), "softap+".to_string()];
+        let mut ndc_disabled = Vec::new();
+        let disabled = disable_ipv6_interfaces_in(
+            root,
+            &ap_list,
+            &[],
+            |iface| matches!(iface, "wlan2" | "rmnet_data2"),
+            |iface| ndc_disabled.push(iface.to_string()),
+        );
+
+        // wlan2 因 accept_ra=0 必须被跳过，仅禁用上游 rmnet_data2
+        assert_eq!(disabled, vec!["rmnet_data2".to_string()]);
+        assert_eq!(ndc_disabled, vec!["rmnet_data2".to_string()]);
+        assert_eq!(
+            fs::read_to_string(root.join("wlan2/disable_ipv6"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("wlan2/accept_ra"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("rmnet_data2/disable_ipv6"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+
+        let mut ndc_enabled = Vec::new();
+        let mut ra_at_ndc_enable = None;
+        let mut disable_v6_at_ndc_enable = None;
+        let restored = restore_ipv6_interfaces_in(root, &ap_list, &[], &disabled, true, |iface| {
+            ndc_enabled.push(iface.to_string());
+            ra_at_ndc_enable = Some(
+                fs::read_to_string(root.join(iface).join("accept_ra"))
+                    .unwrap()
+                    .trim()
+                    .to_string(),
+            );
+            disable_v6_at_ndc_enable = Some(
+                fs::read_to_string(root.join(iface).join("disable_ipv6"))
+                    .unwrap()
+                    .trim()
+                    .to_string(),
+            );
+        });
+
+        assert_eq!(restored, vec!["rmnet_data2".to_string()]);
+        assert_eq!(ndc_enabled, vec!["rmnet_data2".to_string()]);
+        // 关键时序断言：ndc enable 触发 disable_ipv6: 1→0 之前，accept_ra 必须已是 2 且 disable_ipv6 仍为 1
+        assert_eq!(ra_at_ndc_enable.as_deref(), Some("2"));
+        assert_eq!(disable_v6_at_ndc_enable.as_deref(), Some("1"));
+        // wlan2 的 accept_ra 必须全程保持 0，不得被误改成 2
+        assert_eq!(
+            fs::read_to_string(root.join("wlan2/accept_ra"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert!(
+            !root.join("wlan2/autoconf").exists(),
+            "不得对未禁用 IPv6 的热点 AP 口 wlan2 写入 autoconf"
+        );
+        // rmnet_data2 已被恢复
+        assert_eq!(
+            fs::read_to_string(root.join("rmnet_data2/disable_ipv6"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("rmnet_data2/accept_ra"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("rmnet_data2/router_solicitations"))
+                .unwrap()
+                .trim(),
+            "3"
+        );
     }
 }

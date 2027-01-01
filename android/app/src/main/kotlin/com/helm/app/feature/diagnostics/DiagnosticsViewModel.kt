@@ -17,6 +17,7 @@ import com.helm.app.core.proto.StatusSnapshot
 import com.helm.app.core.proto.formatCoreEngineLabel
 import com.helm.app.data.DiagnosticsRepository
 import com.helm.app.data.StatusRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -61,6 +62,7 @@ data class DiagnosticsUiState(
     val isSwitchingCore: Boolean = false,
     val pendingSwitchTarget: String? = null,
     val lastCoreRollbackReason: String? = null,
+    val lastCoreSwitchError: String? = null,
     val coreSwitchSupported: Boolean = false,
     val runtimeStatus: StatusSnapshot? = null,
 ) {
@@ -112,6 +114,7 @@ class DiagnosticsViewModel(
     private var tailLoadJob: Job? = null
     private var enginesLoadJob: Job? = null
     private var statusLoadJob: Job? = null
+    private var lightCheckJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -158,9 +161,18 @@ class DiagnosticsViewModel(
                     is DaemonEventPayload.CoreRolledBack -> {
                         val fromLabel = formatCoreEngineLabel(payload.from)
                         val toLabel = formatCoreEngineLabel(payload.to)
-                        val summary = "$fromLabel 已自动回滚至 $toLabel：${payload.reason}"
-                        _uiState.update { it.copy(lastCoreRollbackReason = summary) }
-                        _messages.trySend(summary)
+                        val detail = payload.reason.trim().ifEmpty { "新内核探活失败" }
+                        // 主动切核在途时由 executeSwitchCore 统一更新横幅并弹出一次 Toast，避免事件流重复弹第 2 条
+                        if (!_uiState.value.isSwitchingCore) {
+                            val summary = "$fromLabel → $toLabel：$detail"
+                            _uiState.update {
+                                it.copy(
+                                    lastCoreRollbackReason = summary,
+                                    lastCoreSwitchError = null,
+                                )
+                            }
+                            _messages.trySend("$fromLabel 已自动回滚至 $toLabel：$detail")
+                        }
                         refreshRuntimeStatus()
                         refreshCoreEnginesIfSupported()
                     }
@@ -198,6 +210,18 @@ class DiagnosticsViewModel(
         }
     }
 
+    /** 进诊断页按需轻量巡检：非离线且尚无巡检结果时静默刷新 `fwCheck`，不抢占 `busyAction` 也不弹 Toast。 */
+    fun ensureFirewallChecked() {
+        val st = _uiState.value
+        if (st.isOfflineFallback || st.fwCheck != null || lightCheckJob?.isActive == true) return
+        lightCheckJob = viewModelScope.launch {
+            runSuspendCatching { diagRepo.checkFirewall() }
+                .onSuccess { res ->
+                    _uiState.update { it.copy(fwCheck = res) }
+                }
+        }
+    }
+
     fun runFirewallCheck() {
         runAction("正在巡检防火墙...") {
             val res = diagRepo.checkFirewall()
@@ -212,6 +236,10 @@ class DiagnosticsViewModel(
         runAction("正在执行防火墙巡检自愈...") {
             val res = diagRepo.repairFirewall()
             _uiState.update { it.copy(fwRepair = res) }
+            runSuspendCatching { diagRepo.checkFirewall() }.onSuccess { checked ->
+                _uiState.update { it.copy(fwCheck = checked) }
+            }
+            refreshRuntimeStatus()
             _messages.trySend(
                 if (res.repaired) {
                     "已自动修复 ${res.issuesBefore.size} 项异常规则（${res.elapsedMs}ms）"
@@ -372,6 +400,7 @@ class DiagnosticsViewModel(
                     isSwitchingCore = true,
                     busyAction = "正在切换至 $targetLabel...",
                     lastCoreRollbackReason = null,
+                    lastCoreSwitchError = null,
                 )
             }
             try {
@@ -382,16 +411,28 @@ class DiagnosticsViewModel(
                 )
                 if (res.rolledBack) {
                     val activeLabel = formatCoreEngineLabel(res.activeEngine)
-                    val reason = res.reason ?: "新内核探活失败，已自动回滚"
-                    _uiState.update { it.copy(lastCoreRollbackReason = reason) }
+                    val reason = res.reason?.trim()?.takeIf { it.isNotEmpty() } ?: "新内核探活失败"
+                    _uiState.update {
+                        it.copy(
+                            lastCoreRollbackReason = reason,
+                            lastCoreSwitchError = null,
+                        )
+                    }
                     _messages.trySend("切换失败并已自动回滚至 $activeLabel：$reason")
                 } else {
                     val activeLabel = formatCoreEngineLabel(res.activeEngine)
                     _messages.trySend("已热切换至 $activeLabel（耗时 ${res.elapsedMs}ms，PID ${res.corePid}）")
                 }
+            } catch (err: CancellationException) {
+                throw err
             } catch (err: Throwable) {
-                val msg = err.message ?: "切换内核失败"
-                _uiState.update { it.copy(lastCoreRollbackReason = msg) }
+                val msg = err.message?.takeIf { it.isNotBlank() } ?: "切换内核失败"
+                _uiState.update {
+                    it.copy(
+                        lastCoreRollbackReason = null,
+                        lastCoreSwitchError = msg,
+                    )
+                }
                 _messages.trySend(msg)
             } finally {
                 _uiState.update { it.copy(isSwitchingCore = false, busyAction = null) }
@@ -409,7 +450,7 @@ class DiagnosticsViewModel(
         if (_uiState.value.busyAction != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(busyAction = label) }
-            runCatching { block() }.onFailure { err ->
+            runSuspendCatching { block() }.onFailure { err ->
                 _messages.trySend(err.message ?: "诊断操作失败")
             }
             _uiState.update { it.copy(busyAction = null) }

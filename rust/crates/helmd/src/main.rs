@@ -22,6 +22,7 @@ use std::time::Duration;
 use helm_config::{
     audit_clash_config, extract_subscription_block, restore_subscription_block, ConfigTxManager,
     HelmdConfig, HelmdTomlValidator, NoopValidator, TxApplyOptions, DEFAULT_MAX_SNAPSHOTS,
+    NET_ADMIN_GID,
 };
 use helm_net::{
     build_rule_plan, check_rules, AndroidSysOps, EffectiveMethod, FirewallEngine,
@@ -36,6 +37,27 @@ use crate::auth::PeerIdentity;
 use crate::rpc::{call_uds_rpc, serve_stream, DaemonState};
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_HELMD_TOML: &str = "/data/adb/helm/helmd.toml";
+
+/// 加载指定路径或默认 `/data/adb/helm/helmd.toml`（默认路径不存在时回退内建默认值）。
+fn load_config_or_default(explicit: Option<&Path>) -> Result<HelmdConfig, String> {
+    if let Some(path) = explicit {
+        let raw =
+            fs::read_to_string(path).map_err(|e| format!("读取 `{}` 失败：{e}", path.display()))?;
+        return HelmdConfig::from_toml_str(&raw)
+            .map_err(|e| format!("解析 `{}` 失败：{e}", path.display()))
+            .map(|(c, _)| c);
+    }
+    let default_path = Path::new(DEFAULT_HELMD_TOML);
+    if default_path.exists() {
+        let raw = fs::read_to_string(default_path)
+            .map_err(|e| format!("读取 `{}` 失败：{e}", default_path.display()))?;
+        return HelmdConfig::from_toml_str(&raw)
+            .map_err(|e| format!("解析 `{}` 失败：{e}", default_path.display()))
+            .map(|(c, _)| c);
+    }
+    Ok(HelmdConfig::default())
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -282,22 +304,46 @@ fn bind_apk_into_config_file(
         let rendered = cfg
             .to_toml_string()
             .map_err(|e| format!("序列化更新后的 helmd.toml 失败：{e}"))?;
-        let snap_dir = config_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(".snapshots")
-            .join("helmd");
-        let tx = ConfigTxManager::new(config_path, snap_dir, DEFAULT_MAX_SNAPSHOTS);
-        tx.apply(
-            &rendered,
-            &HelmdTomlValidator,
-            TxApplyOptions {
-                dry_run: false,
-                expected_sha256: None,
-                reason: Some(format!("自动绑定 APK 双因子凭据: {pkg}")),
-            },
-        )
-        .map_err(|e| format!("原子写入 `{}` 失败：{e}", config_path.display()))?;
+        let reason = format!("自动绑定 APK 双因子凭据: {pkg}");
+
+        // 若守护正在运行且目标为默认 helmd.toml，优先通过 UDS `config.tx_apply` 写入并同步刷新守护内存白名单
+        let mut applied_via_rpc = false;
+        let sock_path = Path::new(DEFAULT_SOCKET_PATH);
+        if config_path == Path::new(DEFAULT_HELMD_TOML) && sock_path.exists() {
+            let params = json!({
+                "target": "helmd",
+                "content": rendered,
+                "dry_run": false,
+                "reason": reason,
+            });
+            if let Ok(resp) =
+                call_uds_rpc(sock_path, &Request::new(1, "config.tx_apply", Some(params)))
+            {
+                if resp.error.is_none() {
+                    applied_via_rpc = true;
+                }
+            }
+        }
+
+        if !applied_via_rpc {
+            let snap_dir = config_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(".snapshots")
+                .join("helmd");
+            let tx = ConfigTxManager::new(config_path, snap_dir, DEFAULT_MAX_SNAPSHOTS)
+                .with_permissions(0o640, Some(NET_ADMIN_GID));
+            tx.apply(
+                &rendered,
+                &HelmdTomlValidator,
+                TxApplyOptions {
+                    dry_run: false,
+                    expected_sha256: None,
+                    reason: Some(reason),
+                },
+            )
+            .map_err(|e| format!("原子写入 `{}` 失败：{e}", config_path.display()))?;
+        }
     }
 
     Ok(BindApkOutcome {
@@ -342,7 +388,8 @@ fn cmd_config_init(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| Path::new("."))
         .join(".snapshots")
         .join("helmd");
-    let tx = ConfigTxManager::new(&output_path, snap_dir, DEFAULT_MAX_SNAPSHOTS);
+    let tx = ConfigTxManager::new(&output_path, snap_dir, DEFAULT_MAX_SNAPSHOTS)
+        .with_permissions(0o640, Some(NET_ADMIN_GID));
     tx.apply(
         &rendered,
         &HelmdTomlValidator,
@@ -495,11 +542,15 @@ fn cmd_config_sub_restore(args: &[String]) -> Result<(), String> {
     let restored = restore_subscription_block(&target_yaml, &backup_block)
         .map_err(|e| format!("回填订阅块失败：{e}"))?;
 
-    let snap_dir = target
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(".snapshots");
-    let tx = ConfigTxManager::new(&target, snap_dir, DEFAULT_MAX_SNAPSHOTS);
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let snap_root = if parent.file_name().and_then(|n| n.to_str()) == Some("clash") {
+        parent.parent().unwrap_or(parent)
+    } else {
+        parent
+    };
+    let snap_dir = snap_root.join(".snapshots").join("clash");
+    let tx = ConfigTxManager::new(&target, snap_dir, DEFAULT_MAX_SNAPSHOTS)
+        .with_permissions(0o640, Some(NET_ADMIN_GID));
     tx.apply(
         &restored,
         &NoopValidator,
@@ -704,15 +755,7 @@ fn cmd_firewall_render(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let cfg = if let Some(path) = cfg_path {
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("读取 `{}` 失败：{e}", path.display()))?;
-        HelmdConfig::from_toml_str(&raw)
-            .map_err(|e| format!("解析 `{}` 失败：{e}", path.display()))?
-            .0
-    } else {
-        HelmdConfig::default()
-    };
+    let cfg = load_config_or_default(cfg_path.as_deref())?;
 
     let ctx = FirewallRuntimeContext {
         core_uid_gid: Some((core_uid, core_gid)),
@@ -768,15 +811,7 @@ fn cmd_firewall_check_dump(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let cfg = if let Some(path) = cfg_path {
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("读取 `{}` 失败：{e}", path.display()))?;
-        HelmdConfig::from_toml_str(&raw)
-            .map_err(|e| format!("解析 `{}` 失败：{e}", path.display()))?
-            .0
-    } else {
-        HelmdConfig::default()
-    };
+    let cfg = load_config_or_default(cfg_path.as_deref())?;
 
     let v4_text = v4_save
         .map(|p| fs::read_to_string(&p).map_err(|e| format!("读取 `{}` 失败：{e}", p.display())))
@@ -857,15 +892,7 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let cfg = if let Some(path) = cfg_path {
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("读取 `{}` 失败：{e}", path.display()))?;
-        HelmdConfig::from_toml_str(&raw)
-            .map_err(|e| format!("解析 `{}` 失败：{e}", path.display()))?
-            .0
-    } else {
-        HelmdConfig::default()
-    };
+    let cfg = load_config_or_default(cfg_path.as_deref())?;
 
     let lock_path = PathBuf::from(&cfg.paths.run_path).join("service.lock");
     let mut core = MihomoCore::new(cfg);
@@ -941,14 +968,7 @@ fn cmd_service(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_emergency_clean(args: &[String]) -> Result<(), String> {
-    let cfg = if let Some(path) = args.first() {
-        let raw = fs::read_to_string(path).map_err(|e| format!("读取 `{path}` 失败：{e}"))?;
-        HelmdConfig::from_toml_str(&raw)
-            .map_err(|e| format!("解析 `{path}` 失败：{e}"))?
-            .0
-    } else {
-        HelmdConfig::default()
-    };
+    let cfg = load_config_or_default(args.first().map(Path::new))?;
 
     let mut engine = FirewallEngine::new(IptablesRestoreBackend, AndroidSysOps);
     let report = engine

@@ -288,7 +288,9 @@ private fun HeroStatusCard(
     onRestartCore: () -> Unit,
 ) {
     val isRunning = state.isRunning
-    val isPaused = isRunning && !state.isGateArmed
+    val gateSupported = state.activeMethod != ProxyMethodOption.TUN &&
+        state.status?.gateState != com.helm.app.core.proto.GateState.UNKNOWN
+    val isPaused = isRunning && gateSupported && !state.isGateArmed
     val reduced = LocalMotionReduced.current
 
     val startColor by animateColorAsState(
@@ -330,8 +332,8 @@ private fun HeroStatusCard(
     val metaText = when {
         state.status == null -> "正在连接服务..."
         !isRunning -> "已停止 · 直连上网"
-        isPaused -> "${state.status.proxyMethod} · 直连放行中"
-        else -> "${state.status.proxyMethod} · 已运行 ${formatUptime(state.status.uptimeSecs)}"
+        isPaused -> "${state.activeMethod.label} · 直连放行中"
+        else -> "${state.activeMethod.label} · 已运行 ${formatUptime(state.status.uptimeSecs)}"
     }
 
     Surface(
@@ -430,11 +432,12 @@ private fun HeroStatusCard(
                     modifier = Modifier.weight(1f),
                     text = when {
                         !isRunning -> "未启用门控"
+                        !gateSupported -> "TUN 不支持门控"
                         isPaused -> "恢复代理"
                         else -> "暂停直连"
                     },
                     onColoredCard = isRunning,
-                    enabled = !busy && isRunning,
+                    enabled = !busy && isRunning && gateSupported,
                     onClick = onToggleGate,
                 )
                 HeroPillButton(

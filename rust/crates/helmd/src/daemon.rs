@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use helm_config::{CoreEngine, HelmdConfig, ProxyMethod, ProxyMode};
+use helm_config::{ConfigValidator, CoreEngine, HelmdConfig, ProxyMethod, ProxyMode};
 use helm_net::SysNetOps;
-use helm_proc::{FileLock, ProxyCore};
-use helm_proto::{CoreState, DaemonEventPayload, LogChannel};
+use helm_proc::{FileLock, MihomoValidator, ProxyCore, MEOW_REJECT_FALLBACK_WARNING};
+use helm_proto::{ConfigTarget, CoreState, DaemonEventPayload, LogChannel};
 use helm_watch::{
     evaluate_network_policy, probe_wifi_status, BypassDecision, EventDebouncer, EventWatcher,
     WatchEvent, WatchPaths,
@@ -208,120 +208,239 @@ fn wait_for_boot_and_fbe() {
 }
 
 fn auto_start_if_enabled(state: &Arc<Mutex<DaemonState>>) {
+    // 阶段 1：短锁检查开关、落盘防呆配置并提取预检快照
+    let (cfg_snapshot, clash_yaml) = {
+        let Ok(mut st) = state.lock() else {
+            return;
+        };
+        if st.is_manual_mode() || st.is_module_disabled() || st.switch_in_progress {
+            st.record_log(
+                LogChannel::Helmd,
+                "INFO",
+                "检测到 manual / disable 标记或正在切核，跳过自动拉起",
+            );
+            return;
+        }
+
+        let _ = st.dynamic_rule_store().ensure_rule_files_exist();
+        if st.config.core.engine == CoreEngine::Meow && crate::rpc::config_requires_tun(&st.config)
+        {
+            st.record_log(
+                LogChannel::Firewall,
+                "WARN",
+                "开机检测到 meow 核心配置了 MIXED/TUN，已自动回落为 TPROXY 防断网",
+            );
+            st.config.proxy.method = ProxyMethod::Tproxy;
+            if st.config.proxy.mode == ProxyMode::Core {
+                st.config.proxy.mode = ProxyMode::Blacklist;
+            }
+            let cfg_clone = st.config.clone();
+            st.core.update_config(cfg_clone);
+            let _ = st.persist_core_engine(CoreEngine::Meow);
+        }
+        if let Err(err) = st.sync_core_tun_for_firewall() {
+            st.record_log(
+                LogChannel::Firewall,
+                "WARN",
+                format!("开机预同步核心 TUN 配置告警：{err}"),
+            );
+        }
+        (st.config.clone(), st.target_path(ConfigTarget::Clash))
+    };
+
+    // 阶段 2：锁外执行核心 `-t` 预检（耗时可达数秒，绝不阻塞 UDS 首连）
+    let primary_engine = cfg_snapshot.core.engine;
+    let fallback_engine = cfg_snapshot.core.fallback_engine;
+    let preflight =
+        |engine: CoreEngine| -> Result<bool, String> {
+            let validator = MihomoValidator::from_config_for_engine(&cfg_snapshot, engine);
+            let warnings = validator.validate(&clash_yaml)?;
+            Ok(engine == CoreEngine::Meow
+                && warnings.iter().any(|w| w == MEOW_REJECT_FALLBACK_WARNING))
+        };
+
+    let (chosen_engine, strip_reject, fallback_reason) = match preflight(primary_engine) {
+        Ok(strip) => (primary_engine, strip, None),
+        Err(first_err) if primary_engine != fallback_engine => {
+            let reason = format!(
+                "开机启动 {} 失败（{first_err}），自动回退至 {}",
+                primary_engine.as_str(),
+                fallback_engine.as_str()
+            );
+            match preflight(fallback_engine) {
+                Ok(strip) => (fallback_engine, strip, Some(reason)),
+                Err(fb_err) => {
+                    if let Ok(mut st) = state.lock() {
+                        st.record_log(LogChannel::Mihomo, "WARN", reason.clone());
+                        st.config.core.engine = fallback_engine;
+                        let cfg_clone = st.config.clone();
+                        st.core.update_config(cfg_clone);
+                        let _ = st.persist_core_engine(fallback_engine);
+                        st.core_switch_state = "rolled_back".to_string();
+                        st.emit_core_rolled_back(primary_engine, fallback_engine, reason);
+                        st.record_log(
+                            LogChannel::Mihomo,
+                            "ERROR",
+                            format!("开机启动核心失败：{fb_err}"),
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        Err(err) => {
+            if let Ok(mut st) = state.lock() {
+                st.record_log(
+                    LogChannel::Mihomo,
+                    "ERROR",
+                    format!("开机启动核心失败：{err}"),
+                );
+            }
+            return;
+        }
+    };
+
+    // 阶段 3：短锁执行已预检启动（若主引擎拉起仍失败且尚未回退，锁外预检备引擎后再短锁回退启动）
+    let active_engine = chosen_engine;
+    let mut started_api = {
+        let Ok(mut st) = state.lock() else {
+            return;
+        };
+        if st.is_manual_mode() || st.is_module_disabled() || st.switch_in_progress {
+            return;
+        }
+        if let Some(reason) = fallback_reason.clone() {
+            st.record_log(LogChannel::Mihomo, "WARN", reason.clone());
+            st.config.core.engine = fallback_engine;
+            let cfg_clone = st.config.clone();
+            st.core.update_config(cfg_clone);
+            let _ = st.persist_core_engine(fallback_engine);
+            st.core_switch_state = "rolled_back".to_string();
+            st.emit_core_rolled_back(primary_engine, fallback_engine, reason);
+        }
+        match st.core.start_prevalidated(strip_reject) {
+            Ok(pid) => Ok((pid, st.core.api_client())),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+
+    if let Err(first_start_err) = &started_api {
+        if active_engine != fallback_engine {
+            let reason = format!(
+                "开机启动 {} 失败（{first_start_err}），自动回退至 {}",
+                active_engine.as_str(),
+                fallback_engine.as_str()
+            );
+            let fb_preflight = preflight(fallback_engine);
+            if let Ok(mut st) = state.lock() {
+                if st.is_manual_mode() || st.is_module_disabled() || st.switch_in_progress {
+                    return;
+                }
+                st.record_log(LogChannel::Mihomo, "WARN", reason.clone());
+                st.config.core.engine = fallback_engine;
+                let cfg_clone = st.config.clone();
+                st.core.update_config(cfg_clone);
+                let _ = st.persist_core_engine(fallback_engine);
+                st.core_switch_state = "rolled_back".to_string();
+                st.emit_core_rolled_back(active_engine, fallback_engine, reason);
+                started_api = match fb_preflight {
+                    Ok(fb_strip) => st
+                        .core
+                        .start_prevalidated(fb_strip)
+                        .map(|pid| (pid, st.core.api_client()))
+                        .map_err(|e| e.to_string()),
+                    Err(err) => Err(err),
+                };
+            }
+        }
+    }
+
+    let (pid, api_client) = match started_api {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Ok(mut st) = state.lock() {
+                st.record_log(
+                    LogChannel::Mihomo,
+                    "ERROR",
+                    format!("开机启动核心失败：{e}"),
+                );
+            }
+            return;
+        }
+    };
+
+    // 阶段 4：短锁登记核心运行态，然后锁外执行 1s 版本探活
+    {
+        let Ok(mut st) = state.lock() else {
+            return;
+        };
+        st.desired_running = true;
+        st.supervisor.record_healthy();
+        st.emit_core_state(CoreState::Running, Some(pid));
+        let engine_name = st.config.core.engine.as_str();
+        st.record_log(
+            LogChannel::Mihomo,
+            "INFO",
+            format!("开机自动启动核心 engine={engine_name} PID={pid}"),
+        );
+    }
+
+    let probed_version = api_client
+        .with_timeout(Duration::from_secs(1))
+        .get_version()
+        .ok()
+        .and_then(|v| {
+            v.get("version")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        });
+
+    // 阶段 5：短锁写入版本号并启用防火墙
     let Ok(mut st) = state.lock() else {
         return;
     };
-    if st.is_manual_mode() || st.is_module_disabled() {
-        st.record_log(
-            LogChannel::Helmd,
-            "INFO",
-            "检测到 manual 或 disable 标记，跳过自动拉起",
-        );
+    if let Some(ver) = probed_version {
+        st.core_version = Some(ver);
+    }
+    if !st.desired_running
+        || st.switch_in_progress
+        || st.is_manual_mode()
+        || st.is_module_disabled()
+    {
         return;
     }
-
-    let _ = st.dynamic_rule_store().ensure_rule_files_exist();
-    if st.config.core.engine == CoreEngine::Meow && crate::rpc::config_requires_tun(&st.config) {
-        st.record_log(
-            LogChannel::Firewall,
-            "WARN",
-            "开机检测到 meow 核心配置了 MIXED/TUN，已自动回落为 TPROXY 防断网",
-        );
-        st.config.proxy.method = ProxyMethod::Tproxy;
-        if st.config.proxy.mode == ProxyMode::Core {
-            st.config.proxy.mode = ProxyMode::Blacklist;
-        }
-        let cfg_clone = st.config.clone();
-        st.core.update_config(cfg_clone);
-        let _ = st.persist_core_engine(CoreEngine::Meow);
-    }
-    if let Err(err) = st.sync_core_tun_for_firewall() {
-        st.record_log(
-            LogChannel::Firewall,
-            "WARN",
-            format!("开机预同步核心 TUN 配置告警：{err}"),
-        );
-    }
-
-    let start_res = match st.core.start() {
-        Ok(pid) => Ok(pid),
-        Err(first_err) if st.config.core.engine != st.config.core.fallback_engine => {
-            let failed_engine = st.config.core.engine;
-            let fallback = st.config.core.fallback_engine;
-            let reason = format!(
-                "开机启动 {} 失败（{first_err}），自动回退至 {}",
-                failed_engine.as_str(),
-                fallback.as_str()
-            );
-            st.record_log(LogChannel::Mihomo, "WARN", reason.clone());
-            st.config.core.engine = fallback;
-            let cfg_clone = st.config.clone();
-            st.core.update_config(cfg_clone);
-            let _ = st.persist_core_engine(fallback);
-            st.core_switch_state = "rolled_back".to_string();
-            st.emit_core_rolled_back(failed_engine, fallback, reason);
-            st.core.start()
-        }
-        Err(err) => Err(err),
-    };
-
-    match start_res {
-        Ok(pid) => {
-            st.desired_running = true;
-            st.supervisor.record_healthy();
-            if let Ok(ver_val) = st
-                .core
-                .api_client()
-                .with_timeout(Duration::from_secs(1))
-                .get_version()
-            {
-                st.core_version = ver_val
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
+    let ctx = st.build_runtime_ctx();
+    let cfg = st.config.clone();
+    match st.firewall.enable(&cfg, &ctx) {
+        Ok(out) => {
+            st.emit_firewall_phase();
+            for warn in &out.warnings {
+                st.record_log(LogChannel::Firewall, "WARN", warn.clone());
             }
-            st.emit_core_state(CoreState::Running, Some(pid));
-            let engine_name = st.config.core.engine.as_str();
             st.record_log(
-                LogChannel::Mihomo,
+                LogChannel::Firewall,
                 "INFO",
-                format!("开机自动启动核心 engine={engine_name} PID={pid}"),
+                format!(
+                    "开机防火墙启用成功 method={}",
+                    out.effective_method.as_str()
+                ),
             );
-            let ctx = st.build_runtime_ctx();
-            let cfg = st.config.clone();
-            match st.firewall.enable(&cfg, &ctx) {
-                Ok(out) => {
-                    st.emit_firewall_phase();
-                    for warn in &out.warnings {
-                        st.record_log(LogChannel::Firewall, "WARN", warn.clone());
-                    }
-                    st.record_log(
-                        LogChannel::Firewall,
-                        "INFO",
-                        format!(
-                            "开机防火墙启用成功 method={}",
-                            out.effective_method.as_str()
-                        ),
-                    );
-                }
-                Err(e) => {
-                    st.emit_firewall_phase();
-                    st.record_log(
-                        LogChannel::Firewall,
-                        "ERROR",
-                        format!("开机防火墙启用失败（已自动回滚）：{e}"),
-                    );
-                }
-            }
         }
         Err(e) => {
+            st.emit_firewall_phase();
             st.record_log(
-                LogChannel::Mihomo,
+                LogChannel::Firewall,
                 "ERROR",
-                format!("开机启动核心失败：{e}"),
+                format!("开机防火墙启用失败（已自动回滚）：{e}"),
             );
         }
     }
+}
+
+/// 仅当本机 IP 实际变更或网络配置目录（`net:`）发生切换时才清理活跃连接，
+/// 避免蜂窝 IPv6 RA 周期续租无故踢断本机与热点长连接。
+pub(crate) fn should_close_connections_on_network_change(ip_changed: bool, summary: &str) -> bool {
+    ip_changed || summary.starts_with("net:")
 }
 
 fn run_event_watch_loop(state: Arc<Mutex<DaemonState>>, paths: WatchPaths) {
@@ -383,6 +502,14 @@ fn handle_watch_event(state: &Arc<Mutex<DaemonState>>, paths: &WatchPaths, ev: W
         WatchEvent::DisableFileChanged { disabled } => {
             let Ok(mut st) = state.lock() else { return };
             if st.is_manual_mode() {
+                return;
+            }
+            if st.switch_in_progress {
+                st.record_log(
+                    LogChannel::Watch,
+                    "WARN",
+                    format!("双核切换进行中，跳过 disable 文件变更处理（disabled={disabled}）"),
+                );
                 return;
             }
             if disabled {
@@ -451,13 +578,17 @@ fn handle_watch_event(state: &Arc<Mutex<DaemonState>>, paths: &WatchPaths, ev: W
             let (api_client_opt, net_ctrl_cfg) = {
                 let Ok(mut st) = state.lock() else { return };
                 let (v4, v6) = st.firewall.sys().list_local_ips();
-                let _ = st.firewall.sync_local_ips(&v4, &v6, false);
-                let client = if st.desired_running {
+                let ip_changed = st.firewall.sync_local_ips(&v4, &v6, false).unwrap_or(false);
+                let client = if !st.switch_in_progress
+                    && st.desired_running
+                    && should_close_connections_on_network_change(ip_changed, &summary)
+                {
                     Some(st.core.api_client())
                 } else {
                     None
                 };
-                let net_cfg = if st.config.network_control.enable
+                let net_cfg = if !st.switch_in_progress
+                    && st.config.network_control.enable
                     && !st.is_manual_mode()
                     && !st.is_module_disabled()
                 {
@@ -477,53 +608,55 @@ fn handle_watch_event(state: &Arc<Mutex<DaemonState>>, paths: &WatchPaths, ev: W
             let wifi_opt = net_ctrl_cfg.as_ref().map(|_| probe_wifi_status());
 
             let Ok(mut st) = state.lock() else { return };
-            if let (Some(net_cfg), Some(wifi)) = (net_ctrl_cfg, wifi_opt) {
-                match evaluate_network_policy(&net_cfg, &wifi) {
-                    BypassDecision::AllowProxy => {
-                        if st.wifi_bypassed {
-                            if net_cfg.bypass_via_iptables {
-                                st.firewall.bypass_disable();
-                                st.wifi_bypassed = false;
-                            } else {
-                                match st.core.start() {
-                                    Ok(pid) => {
-                                        st.emit_core_state(CoreState::Running, Some(pid));
-                                        if st.firewall.gate_state()
-                                            != helm_proto::GateState::Unknown
-                                        {
-                                            let _ = st.firewall.arm();
+            if !st.switch_in_progress {
+                if let (Some(net_cfg), Some(wifi)) = (net_ctrl_cfg, wifi_opt) {
+                    match evaluate_network_policy(&net_cfg, &wifi) {
+                        BypassDecision::AllowProxy => {
+                            if st.wifi_bypassed {
+                                if net_cfg.bypass_via_iptables {
+                                    st.firewall.bypass_disable();
+                                    st.wifi_bypassed = false;
+                                } else {
+                                    match st.core.start() {
+                                        Ok(pid) => {
+                                            st.emit_core_state(CoreState::Running, Some(pid));
+                                            if st.firewall.gate_state()
+                                                != helm_proto::GateState::Unknown
+                                            {
+                                                let _ = st.firewall.arm();
+                                            }
+                                            st.emit_firewall_phase();
+                                            st.wifi_bypassed = false;
                                         }
-                                        st.emit_firewall_phase();
-                                        st.wifi_bypassed = false;
-                                    }
-                                    Err(e) => {
-                                        st.record_log(
-                                            LogChannel::Mihomo,
-                                            "ERROR",
-                                            format!("退出旁路恢复核心失败：{e}"),
-                                        );
+                                        Err(e) => {
+                                            st.record_log(
+                                                LogChannel::Mihomo,
+                                                "ERROR",
+                                                format!("退出旁路恢复核心失败：{e}"),
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    BypassDecision::BypassByIptables => {
-                        if !st.wifi_bypassed && st.firewall.bypass_enable().is_ok() {
-                            st.wifi_bypassed = true;
-                        }
-                    }
-                    BypassDecision::BypassByStopCore => {
-                        if !st.wifi_bypassed {
-                            let _ = st.core.stop();
-                            st.emit_core_state(CoreState::Stopped, None);
-                            if st.firewall.gate_state() != helm_proto::GateState::Unknown {
-                                let _ = st.firewall.disarm();
+                        BypassDecision::BypassByIptables => {
+                            if !st.wifi_bypassed && st.firewall.bypass_enable().is_ok() {
+                                st.wifi_bypassed = true;
                             }
-                            st.emit_firewall_phase();
-                            st.wifi_bypassed = true;
                         }
+                        BypassDecision::BypassByStopCore => {
+                            if !st.wifi_bypassed {
+                                let _ = st.core.stop();
+                                st.emit_core_state(CoreState::Stopped, None);
+                                if st.firewall.gate_state() != helm_proto::GateState::Unknown {
+                                    let _ = st.firewall.disarm();
+                                }
+                                st.emit_firewall_phase();
+                                st.wifi_bypassed = true;
+                            }
+                        }
+                        BypassDecision::Disabled => {}
                     }
-                    BypassDecision::Disabled => {}
                 }
             }
 
@@ -604,10 +737,12 @@ pub(crate) fn process_observation_tick(st: &mut DaemonState, exited: bool, is_al
             st.desired_running = true;
             st.emit_core_state(CoreState::Running, Some(pid));
             if st.firewall.phase() == helm_proto::FirewallPhase::Ready {
-                let ctx = st.build_runtime_ctx();
-                let fw_cfg = st.config.clone();
-                match st.firewall.enable(&fw_cfg, &ctx) {
-                    Ok(_) => {
+                let ipv6_dns_port = helm_net::ipv6_dns_tproxy_port(&st.config);
+                match st.rebuild_firewall_preserving_gate_and_bypass() {
+                    Ok(out) => {
+                        for warn in &out.warnings {
+                            st.record_log(LogChannel::Firewall, "WARN", warn.clone());
+                        }
                         st.emit_firewall_phase();
                         st.record_log(
                             LogChannel::Firewall,
@@ -615,7 +750,7 @@ pub(crate) fn process_observation_tick(st: &mut DaemonState, exited: bool, is_al
                             format!(
                                 "观察期回滚至 {} 后已同步重建防火墙规则（IPv6 DNS TPROXY -> {}）",
                                 to.as_str(),
-                                helm_net::ipv6_dns_tproxy_port(&fw_cfg)
+                                ipv6_dns_port
                             ),
                         );
                     }
@@ -745,9 +880,28 @@ fn run_core_supervisor_loop(state: Arc<Mutex<DaemonState>>) {
         if let Some(delay) = backoff {
             thread::sleep(delay);
             if let Ok(mut st) = state.lock() {
-                if !st.switch_in_progress && st.desired_running && !st.wifi_bypassed {
-                    if let Ok(pid) = st.core.start() {
-                        st.emit_core_state(CoreState::Running, Some(pid));
+                if !st.switch_in_progress
+                    && st.desired_running
+                    && !st.wifi_bypassed
+                    && !st.is_manual_mode()
+                    && !st.is_module_disabled()
+                {
+                    match st.core.restart() {
+                        Ok(pid) => {
+                            st.emit_core_state(CoreState::Running, Some(pid));
+                            st.record_log(
+                                LogChannel::Mihomo,
+                                "INFO",
+                                format!("监督器退避重启核心成功 PID={pid}"),
+                            );
+                        }
+                        Err(e) => {
+                            st.record_log(
+                                LogChannel::Mihomo,
+                                "ERROR",
+                                format!("监督器退避重启核心失败：{e}"),
+                            );
+                        }
                     }
                 }
             }
@@ -770,4 +924,33 @@ fn sync_hosts_mount(hosts_file: &Path) {
             "/system/etc/hosts",
         ])
         .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_changed_connection_close_gate_only_fires_on_ip_change_or_net_prefix() {
+        assert!(!should_close_connections_on_network_change(
+            false,
+            "addr:rmnet_data2"
+        ));
+        assert!(!should_close_connections_on_network_change(
+            false,
+            "route:ra_renew"
+        ));
+        assert!(should_close_connections_on_network_change(
+            true,
+            "addr:rmnet_data2"
+        ));
+        assert!(should_close_connections_on_network_change(
+            false,
+            "net:misc_net"
+        ));
+        assert!(should_close_connections_on_network_change(
+            true,
+            "net:misc_net"
+        ));
+    }
 }

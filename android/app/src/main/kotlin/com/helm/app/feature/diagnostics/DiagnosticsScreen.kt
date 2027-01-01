@@ -35,6 +35,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +64,8 @@ import com.helm.app.core.designsystem.LocalHelmDarkTheme
 import com.helm.app.core.designsystem.OfflineFallbackBanner
 import com.helm.app.core.proto.ConfigTarget
 import com.helm.app.core.proto.CoreState
+import com.helm.app.core.proto.FirewallCheckResult
+import com.helm.app.core.proto.FirewallPhase
 import com.helm.app.core.proto.StatusSnapshot
 import com.helm.app.core.proto.formatCoreEngineLabel
 import com.helm.app.core.proto.formatUptime
@@ -102,6 +105,7 @@ fun DiagnosticsScreen(
     onDismissConfigAlert: () -> Unit,
     onNotifyConfigMessage: (String) -> Unit,
     onRefreshCoreEngines: () -> Unit = {},
+    onEnsureFirewallChecked: () -> Unit = {},
     onRequestSwitchCore: (String) -> Unit = {},
     onDismissSwitchCoreDialog: () -> Unit = {},
     onConfirmSwitchCore: () -> Unit = {},
@@ -111,6 +115,12 @@ fun DiagnosticsScreen(
     val isDark = LocalHelmDarkTheme.current
     var showLogSheet by remember { mutableStateOf(false) }
     var showProbeSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.isOfflineFallback) {
+        if (!state.isOfflineFallback) {
+            onEnsureFirewallChecked()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -123,9 +133,18 @@ fun DiagnosticsScreen(
             OfflineFallbackBanner()
         }
 
-        // 主面块 1：状态卡（仅保留干净蓝胶囊「一键修复」，移除「恢复直连」按钮）
+        // 主面块 1：状态卡（综合离线态、防火墙阶段、核心状态与巡检结果真实展示）
         HyperCard(contentPaddingDp = 16) {
-            val issueCount = state.fwCheck?.takeIf { !it.ok }?.issues?.size ?: 0
+            val statusSummary = resolveDiagnosticsStatusSummary(
+                isOfflineFallback = state.isOfflineFallback,
+                runtimeStatus = runtimeStatus,
+                fwCheck = state.fwCheck,
+            )
+            val statusColor = when (statusSummary.tone) {
+                DiagnosticsStatusTone.SUCCESS -> HyperOsTokens.Success
+                DiagnosticsStatusTone.WARNING -> HyperOsTokens.Warning
+                DiagnosticsStatusTone.NEUTRAL -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -133,14 +152,14 @@ fun DiagnosticsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
-                        text = if (issueCount > 0) "异常 $issueCount 项" else "运行正常",
+                        text = statusSummary.title,
                         fontSize = 19.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (issueCount > 0) HyperOsTokens.Warning else HyperOsTokens.Success,
+                        color = statusColor,
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "防火墙与路由",
+                        text = statusSummary.subtitle,
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -657,14 +676,118 @@ private fun CoreEngineSwitchCard(
                     .background(HyperOsTokens.Warning.copy(alpha = 0.14f))
                     .padding(horizontal = 10.dp, vertical = 7.dp),
             ) {
+                val bannerText = if (reason.contains("已自动回滚")) reason else "已自动回滚：$reason"
                 Text(
-                    text = "已自动回滚：$reason",
+                    text = bannerText,
                     fontSize = 12.sp,
                     color = HyperOsTokens.Warning,
                 )
             }
         }
+
+        state.lastCoreSwitchError?.let { errorMsg ->
+            Spacer(modifier = Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(HyperOsTokens.Danger.copy(alpha = 0.12f))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+            ) {
+                val bannerText = if (errorMsg.startsWith("切换失败")) errorMsg else "切换失败：$errorMsg"
+                Text(
+                    text = bannerText,
+                    fontSize = 12.sp,
+                    color = HyperOsTokens.Danger,
+                )
+            }
+        }
     }
+}
+
+internal enum class DiagnosticsStatusTone {
+    SUCCESS,
+    WARNING,
+    NEUTRAL,
+}
+
+internal data class DiagnosticsStatusSummary(
+    val title: String,
+    val subtitle: String,
+    val tone: DiagnosticsStatusTone,
+)
+
+internal fun resolveDiagnosticsStatusSummary(
+    isOfflineFallback: Boolean,
+    runtimeStatus: StatusSnapshot?,
+    fwCheck: FirewallCheckResult?,
+): DiagnosticsStatusSummary {
+    if (isOfflineFallback) {
+        return DiagnosticsStatusSummary(
+            title = "离线兜底",
+            subtitle = "仅离线查看，无法实时巡检",
+            tone = DiagnosticsStatusTone.WARNING,
+        )
+    }
+    if (runtimeStatus == null && fwCheck == null) {
+        return DiagnosticsStatusSummary(
+            title = "待检查",
+            subtitle = "防火墙与路由",
+            tone = DiagnosticsStatusTone.NEUTRAL,
+        )
+    }
+    if (fwCheck != null && !fwCheck.ok) {
+        return DiagnosticsStatusSummary(
+            title = "异常 ${fwCheck.issues.size} 项",
+            subtitle = "防火墙与路由规则存在缺失",
+            tone = DiagnosticsStatusTone.WARNING,
+        )
+    }
+    if (runtimeStatus?.firewallPhase == FirewallPhase.FAILED) {
+        return DiagnosticsStatusSummary(
+            title = "防火墙异常",
+            subtitle = "规则加载异常，建议执行一键修复",
+            tone = DiagnosticsStatusTone.WARNING,
+        )
+    }
+    if (runtimeStatus?.firewallPhase == FirewallPhase.BUILDING ||
+        runtimeStatus?.firewallPhase == FirewallPhase.STOPPING
+    ) {
+        return DiagnosticsStatusSummary(
+            title = "处理中",
+            subtitle = "防火墙规则切换中",
+            tone = DiagnosticsStatusTone.NEUTRAL,
+        )
+    }
+    if (runtimeStatus != null &&
+        runtimeStatus.coreState == CoreState.STOPPED &&
+        runtimeStatus.firewallPhase == FirewallPhase.STOPPED
+    ) {
+        return DiagnosticsStatusSummary(
+            title = "已停止",
+            subtitle = "代理与防火墙规则均未启用",
+            tone = DiagnosticsStatusTone.NEUTRAL,
+        )
+    }
+    if (runtimeStatus != null && runtimeStatus.coreState != CoreState.RUNNING) {
+        return DiagnosticsStatusSummary(
+            title = "核心未运行",
+            subtitle = "代理核心未就绪，请检查状态",
+            tone = DiagnosticsStatusTone.WARNING,
+        )
+    }
+    if (fwCheck?.ok == true) {
+        return DiagnosticsStatusSummary(
+            title = "运行正常",
+            subtitle = "防火墙与路由巡检通过（${fwCheck.elapsedMs}ms）",
+            tone = DiagnosticsStatusTone.SUCCESS,
+        )
+    }
+    return DiagnosticsStatusSummary(
+        title = "运行正常",
+        subtitle = "防火墙与路由",
+        tone = DiagnosticsStatusTone.SUCCESS,
+    )
 }
 
 @Composable

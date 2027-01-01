@@ -48,6 +48,5 @@ cmd package uninstall --user 0 com.helm.app >/dev/null 2>&1 \
     || true
 
 rm -f /data/adb/service.d/Helm_service.sh 2>/dev/null || true
-rm -f /data/adb/ksu/service.d/Helm_service.sh 2>/dev/null || true
 rm -rf /data/adb/helm 2>/dev/null || true
 rm -rf /dev/.helm /dev/.helm_svc_boot 2>/dev/null || true

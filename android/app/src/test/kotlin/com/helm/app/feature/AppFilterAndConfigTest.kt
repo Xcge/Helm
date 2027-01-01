@@ -158,7 +158,7 @@ class AppFilterAndConfigTest {
                 "config.sub_get" -> send(
                     """{"v":1,"id":${req.id},"result":{"found":true,"block":"# 订阅地址相关\nurl: old\nprofile: # ↑\n","clash_sha256":"clash_sha_1"}}""",
                 )
-                "config.sub_set" -> {
+                "config.sub_set", "config.tx_apply" -> {
                     if (req.params.toString().contains("BROKEN_YAML")) {
                         send("""{"v":1,"id":${req.id},"error":{"code":"E_CONFIG_VALIDATION_FAILED","message":"line 2 syntax error"}}""")
                     } else {
@@ -209,20 +209,20 @@ class AppFilterAndConfigTest {
         waitUntil { savedBlockList.get() != null }
         assertEquals(listOf("0:com.example.ad"), savedBlockList.get()!!.packages)
 
-        // 2. ConfigViewModel：订阅块编辑、预检失败弹窗保留草稿、合法提交与快照回滚
+        // 2. ConfigViewModel：全文配置编辑、预检失败弹窗保留草稿、合法提交与快照回滚
         val cfgVm = ConfigViewModel(configRepo)
         cfgVm.selectTarget(ConfigTarget.CLASH)
         waitUntil { cfgVm.uiState.value.snapshots.size == 1 }
 
-        cfgVm.openSubBlockEditor()
-        waitUntil { cfgVm.uiState.value.editorMode == EditorMode.SUBSCRIPTION_BLOCK }
+        cfgVm.openFullEditor()
+        waitUntil { cfgVm.uiState.value.editorMode == EditorMode.FULL_CONFIG }
 
         // 模拟写入错误 YAML：必须弹告警且保持编辑器打开不丢草稿
         cfgVm.updateDraftContent("BROKEN_YAML")
         cfgVm.submitEditor(dryRun = true)
         waitUntil { cfgVm.uiState.value.validationAlert != null }
         assertEquals("E_CONFIG_VALIDATION_FAILED", cfgVm.uiState.value.validationAlert?.code)
-        assertEquals(EditorMode.SUBSCRIPTION_BLOCK, cfgVm.uiState.value.editorMode)
+        assertEquals(EditorMode.FULL_CONFIG, cfgVm.uiState.value.editorMode)
 
         // 修正后正式提交
         cfgVm.dismissValidationAlert()

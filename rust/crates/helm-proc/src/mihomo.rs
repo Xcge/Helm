@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,15 +13,16 @@ use std::time::{Duration, Instant};
 
 use helm_config::{ConfigValidator, CoreEngine, HelmdConfig};
 use helm_proto::CoreState;
-use rustix::process::{getuid, kill_process, setrlimit, Pid, Resource, Rlimit, Signal};
+use rustix::fs::Mode;
+use rustix::process::{getuid, kill_process, setrlimit, umask, Pid, Resource, Rlimit, Signal};
 use thiserror::Error;
 
 use crate::api_client::{MihomoApiClient, MihomoEndpoint};
 use crate::config_translate::{translate_clash_yaml_for_meow, TranslateOptions};
 use crate::log_rotator::RotatingLog;
 use crate::proc_scan::{
-    classify_port_occupier, find_core_pids, process_has_socket_fd, read_proc_comm, read_proc_info,
-    resolve_user_group, scan_port_occupiers, PortAction, ALLOWED_CORE_COMMS,
+    classify_port_occupier, find_core_pids, read_proc_comm, read_proc_info, resolve_user_group,
+    scan_port_occupiers, PortAction, ALLOWED_CORE_COMMS,
 };
 
 /// `cache.db` 自动重建阈值（超过 32 MiB 时启动前清理，防止 bbolt 长期单调膨胀）。
@@ -589,17 +591,14 @@ impl MihomoCore {
             .into_iter()
             .next()
     }
-}
-
-impl ProxyCore for MihomoCore {
-    fn validate_config(&self, config_path: &Path) -> Result<Vec<String>, ProcError> {
-        let validator = MihomoValidator::from_config(&self.cfg);
-        validator
-            .validate(config_path)
-            .map_err(ProcError::ConfigCheckFailed)
+    /// 跳过 `-t` 预检直接启动核心（供已在锁外完成预检的 `core.switch` / 开机流程调用，
+    /// 避免在持有全局 `DaemonState` 锁期间重复执行最长 15s 的 `-t` 预检并保留预检结果 `strip_reject`）。
+    pub fn start_prevalidated(&mut self, strip_reject: bool) -> Result<u32, ProcError> {
+        self.meow_strip_reject = strip_reject;
+        self.start_inner(true)
     }
 
-    fn start(&mut self) -> Result<u32, ProcError> {
+    fn start_inner(&mut self, skip_validate: bool) -> Result<u32, ProcError> {
         if self.cfg.core.bin_name != "clash" && self.cfg.core.bin_name != "mihomo" {
             return Err(ProcError::UnsupportedCore(self.cfg.core.bin_name.clone()));
         }
@@ -619,10 +618,12 @@ impl ProxyCore for MihomoCore {
         }
 
         // 1. 启动前预检 config.yaml（Meow 模式下自动转译并探测是否需兜底剥离 type: reject）
-        let cfg_yaml = self.config_yaml_path();
-        let warnings = self.validate_config(&cfg_yaml)?;
-        if engine == CoreEngine::Meow {
-            self.meow_strip_reject = warnings.iter().any(|w| w == MEOW_REJECT_FALLBACK_WARNING);
+        if !skip_validate {
+            let cfg_yaml = self.config_yaml_path();
+            let warnings = self.validate_config(&cfg_yaml)?;
+            if engine == CoreEngine::Meow {
+                self.meow_strip_reject = warnings.iter().any(|w| w == MEOW_REJECT_FALLBACK_WARNING);
+            }
         }
 
         // 2. 安全端口冲突检查（绝不盲杀未知进程）
@@ -690,7 +691,21 @@ impl ProxyCore for MihomoCore {
             cmd.uid(uid).gid(gid);
         }
 
-        let mut child = cmd.spawn()?;
+        // 收敛既有 fakeip-*.json 权限，并收敛子核心 umask（0027），防止落成 0666 全局可写
+        for name in ["fakeip-v4.json", "fakeip-v6.json"] {
+            let fakeip_path = self.work_dir().join(name);
+            if fakeip_path.exists() {
+                helm_config::harden_file_permissions(
+                    &fakeip_path,
+                    0o640,
+                    Some(helm_config::NET_ADMIN_GID),
+                );
+            }
+        }
+        let prev_umask = umask(Mode::from_raw_mode(0o027));
+        let spawn_result = cmd.spawn();
+        let _ = umask(prev_umask);
+        let mut child = spawn_result?;
         if let Some(stdout_pipe) = child.stdout.take() {
             spawn_pipe_to_rotating_log(stdout_pipe, stdout_log_path, max_log_bytes, max_log_files);
         }
@@ -705,14 +720,14 @@ impl ProxyCore for MihomoCore {
             Some(helm_config::NET_ADMIN_GID),
         );
 
-        // 4. 等待 UDS 就绪或 /proc/<pid>/fd 出现 socket，期间检测是否早退
+        // 4. 等待控制 UDS 真正创建并可连通，期间检测是否早退（禁止被其他早期 socket fd 短路）
         let deadline = Instant::now() + self.startup_timeout;
         let ready = loop {
             if let Some(exit_status) = child.try_wait()? {
                 let _ = fs::remove_file(&self.cfg.paths.pid_file);
                 return Err(ProcError::ExitedEarly(exit_status.to_string()));
             }
-            if ctl_sock.exists() || process_has_socket_fd(&self.proc_root, pid) {
+            if is_controller_socket_ready(&ctl_sock) {
                 break true;
             }
             if Instant::now() >= deadline {
@@ -730,13 +745,26 @@ impl ProxyCore for MihomoCore {
             });
         }
 
-        // 收紧 mihomo 内部控制 UDS 权限为 0660（root:net_admin），禁止第三方 App 绕过 helmd 直连
+        // 收紧内部控制 UDS 权限为 0600（仅 uid=0 独占，满足 meow-rs 强校验且禁止非 root 绕过 helmd）
         if ctl_sock.exists() {
-            let _ = fs::set_permissions(&ctl_sock, fs::Permissions::from_mode(0o660));
+            let _ = fs::set_permissions(&ctl_sock, fs::Permissions::from_mode(0o600));
         }
 
         self.child = Some(child);
         Ok(pid)
+    }
+}
+
+impl ProxyCore for MihomoCore {
+    fn validate_config(&self, config_path: &Path) -> Result<Vec<String>, ProcError> {
+        let validator = MihomoValidator::from_config(&self.cfg);
+        validator
+            .validate(config_path)
+            .map_err(ProcError::ConfigCheckFailed)
+    }
+
+    fn start(&mut self) -> Result<u32, ProcError> {
+        self.start_inner(false)
     }
 
     fn stop(&mut self) -> Result<(), ProcError> {
@@ -813,6 +841,21 @@ impl ProxyCore for MihomoCore {
     }
 }
 
+/// 验证控制面 UDS 路径已创建且 listener 已就绪可连（短超时配置避免阻塞）。
+fn is_controller_socket_ready(ctl_sock: &Path) -> bool {
+    if !ctl_sock.exists() {
+        return false;
+    }
+    match UnixStream::connect(ctl_sock) {
+        Ok(stream) => {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// 将子进程管道输出按行转发至定长轮转日志（2 MB × 3），子进程退出管道 EOF 后线程自动结束。
 fn spawn_pipe_to_rotating_log<R: std::io::Read + Send + 'static>(
     pipe: R,
@@ -840,13 +883,34 @@ fn spawn_pipe_to_rotating_log<R: std::io::Read + Send + 'static>(
         });
 }
 
+fn is_pid_alive_non_zombie(proc_root: &Path, pid: u32) -> bool {
+    let pid_dir = proc_root.join(pid.to_string());
+    if !pid_dir.exists() {
+        return false;
+    }
+    if let Ok(status) = fs::read_to_string(pid_dir.join("status")) {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("State:") {
+                if rest.trim_start().starts_with('Z') {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    true
+}
+
 fn terminate_pid_gracefully(proc_root: &Path, pid: u32, grace: Duration) -> Result<(), ProcError> {
     let Some(raw_pid) = Pid::from_raw(pid as i32) else {
         return Ok(());
     };
+    if !is_pid_alive_non_zombie(proc_root, pid) {
+        return Ok(());
+    }
     let _ = kill_process(raw_pid, Signal::TERM);
     let deadline = Instant::now() + grace;
-    while proc_root.join(pid.to_string()).exists() {
+    while is_pid_alive_non_zombie(proc_root, pid) {
         if Instant::now() >= deadline {
             let _ = kill_process(raw_pid, Signal::KILL);
             thread::sleep(Duration::from_millis(100));
@@ -854,7 +918,7 @@ fn terminate_pid_gracefully(proc_root: &Path, pid: u32, grace: Duration) -> Resu
         }
         thread::sleep(Duration::from_millis(50));
     }
-    if proc_root.join(pid.to_string()).exists() {
+    if is_pid_alive_non_zombie(proc_root, pid) {
         return Err(ProcError::StopFailed {
             pid,
             reason: "SIGKILL 后进程目录依然存在".to_string(),
@@ -874,40 +938,57 @@ mod tests {
 
     fn write_mock_mihomo_script(dir: &Path) -> PathBuf {
         let script_path = dir.join("clash");
-        let script = r#"#!/bin/sh
-if [ "$1" = "-t" ]; then
-  # 读取 -f 后面的配置路径
-  shift
-  cfg=""
-  while [ "$#" -gt 0 ]; do
-    if [ "$1" = "-f" ]; then
-      cfg="$2"
-      shift 2
-    else
-      shift
-    fi
-  done
-  if grep -q "INVALID_YAML" "$cfg" 2>/dev/null; then
-    echo "line 1: invalid config syntax" >&2
-    exit 1
-  fi
-  echo "configuration file test is successful"
-  exit 0
-fi
+        let script = r#"#!/usr/bin/env python3
+import os, signal, socket, sys, time
 
-# 模拟常驻运行：创建 -ext-ctl-unix 指定文件并休眠
-sock=""
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = "-ext-ctl-unix" ]; then
-    sock="$2"
-    shift 2
-  else
-    shift
-  fi
-done
-[ -n "$sock" ] && touch "$sock"
-trap 'exit 0' TERM INT
-sleep 30
+args = sys.argv[1:]
+if len(args) > 0 and args[0] == "-t":
+    cfg = ""
+    i = 1
+    while i < len(args):
+        if args[i] == "-f" and i + 1 < len(args):
+            cfg = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    try:
+        with open(cfg, "r", encoding="utf-8") as fh:
+            if "INVALID_YAML" in fh.read():
+                sys.stderr.write("line 1: invalid config syntax\n")
+                sys.exit(1)
+    except OSError:
+        pass
+    print("configuration file test is successful")
+    sys.exit(0)
+
+sock_path = ""
+i = 0
+while i < len(args):
+    if args[i] == "-ext-ctl-unix" and i + 1 < len(args):
+        sock_path = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+srv = None
+if sock_path:
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(8)
+
+def _stop(_sig, _frame):
+    if srv is not None:
+        try:
+            srv.close()
+        except OSError:
+            pass
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, _stop)
+signal.signal(signal.SIGINT, _stop)
+time.sleep(30)
 "#;
         fs::write(&script_path, script).expect("写入模拟脚本应成功");
         let mut perms = fs::metadata(&script_path).unwrap().permissions();
@@ -989,23 +1070,38 @@ sleep 30
         let env_dump = dir.path().join("env_dump.txt");
         let script_path = dir.path().join("clash");
         let script = format!(
-            r#"#!/bin/sh
-if [ "$1" = "-t" ]; then
-  exit 0
-fi
-printf "GOGC=%s\nGOMEMLIMIT=%s\nGODEBUG=%s\n" "${{GOGC:-<unset>}}" "${{GOMEMLIMIT:-<unset>}}" "${{GODEBUG:-<unset>}}" > "{dump}"
-sock=""
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = "-ext-ctl-unix" ]; then
-    sock="$2"
-    shift 2
-  else
-    shift
-  fi
-done
-[ -n "$sock" ] && touch "$sock"
-trap 'exit 0' TERM INT
-sleep 30
+            r#"#!/usr/bin/env python3
+import os, signal, socket, sys, time
+
+args = sys.argv[1:]
+if len(args) > 0 and args[0] == "-t":
+    sys.exit(0)
+
+with open("{dump}", "w", encoding="utf-8") as fh:
+    fh.write(f"GOGC={{os.environ.get('GOGC', '<unset>')}}\n")
+    fh.write(f"GOMEMLIMIT={{os.environ.get('GOMEMLIMIT', '<unset>')}}\n")
+    fh.write(f"GODEBUG={{os.environ.get('GODEBUG', '<unset>')}}\n")
+
+sock_path = ""
+i = 0
+while i < len(args):
+    if args[i] == "-ext-ctl-unix" and i + 1 < len(args):
+        sock_path = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+srv = None
+if sock_path:
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(8)
+
+signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+signal.signal(signal.SIGINT, lambda _s, _f: sys.exit(0))
+time.sleep(30)
 "#,
             dump = env_dump.display()
         );
@@ -1087,23 +1183,38 @@ sleep 30
         let args_dump = dir.path().join("meow_args.txt");
         let script_path = dir.path().join("meow");
         let script = format!(
-            r#"#!/bin/sh
-if [ "$1" = "-t" ]; then
-  exit 0
-fi
-printf "ARGS=%s\nGOGC=%s\nGOMEMLIMIT=%s\n" "$*" "${{GOGC:-<unset>}}" "${{GOMEMLIMIT:-<unset>}}" > "{dump}"
-sock=""
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--ext-ctl-unix" ]; then
-    sock="$2"
-    shift 2
-  else
-    shift
-  fi
-done
-[ -n "$sock" ] && touch "$sock"
-trap 'exit 0' TERM INT
-sleep 30
+            r#"#!/usr/bin/env python3
+import os, signal, socket, sys, time
+
+args = sys.argv[1:]
+if len(args) > 0 and args[0] == "-t":
+    sys.exit(0)
+
+with open("{dump}", "w", encoding="utf-8") as fh:
+    fh.write(f"ARGS={{' '.join(args)}}\n")
+    fh.write(f"GOGC={{os.environ.get('GOGC', '<unset>')}}\n")
+    fh.write(f"GOMEMLIMIT={{os.environ.get('GOMEMLIMIT', '<unset>')}}\n")
+
+sock_path = ""
+i = 0
+while i < len(args):
+    if args[i] == "--ext-ctl-unix" and i + 1 < len(args):
+        sock_path = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+srv = None
+if sock_path:
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(8)
+
+signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+signal.signal(signal.SIGINT, lambda _s, _f: sys.exit(0))
+time.sleep(30)
 "#,
             dump = args_dump.display()
         );
@@ -1202,5 +1313,177 @@ exit 0
             .validate(&cfg_file)
             .expect("未打补丁的 meow 应自动触发 reject 兜底并通过预检");
         assert!(warnings.iter().any(|w| w == MEOW_REJECT_FALLBACK_WARNING));
+    }
+
+    #[test]
+    fn start_waits_for_controller_socket_listen_and_hardens_to_0600() {
+        let dir = tempdir().expect("创建临时目录应成功");
+        let early_sock = dir.path().join("unrelated.sock");
+        let script_path = dir.path().join("clash");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import os, signal, socket, sys, time
+
+args = sys.argv[1:]
+if len(args) > 0 and args[0] == "-t":
+    sys.exit(0)
+
+sock_path = ""
+i = 0
+while i < len(args):
+    if args[i] == "-ext-ctl-unix" and i + 1 < len(args):
+        sock_path = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+# 1. 启动之初先开一个无关监听 socket（模拟核心早期 DNS/代理端口，不得触发就绪短路）
+early = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+early.bind("{early}")
+early.listen(4)
+time.sleep(0.20)
+
+# 2. 仅 bind ctl_sock 尚未 listen，且权限故意设为 0660（不得提前就绪）
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+ctl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ctl.bind(sock_path)
+os.chmod(sock_path, 0o660)
+time.sleep(0.15)
+
+# 3. 正式 listen 后才允许 start() 返回，并由 helmd 收紧至 0600
+ctl.listen(8)
+signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+signal.signal(signal.SIGINT, lambda _s, _f: sys.exit(0))
+time.sleep(30)
+"#,
+            early = early_sock.display()
+        );
+        fs::write(&script_path, script).unwrap();
+        let mut perms = fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).unwrap();
+
+        let clash_dir = dir.path().join("clash_box").join("clash");
+        let run_dir = dir.path().join("run");
+        fs::create_dir_all(&clash_dir).unwrap();
+        fs::write(clash_dir.join("config.yaml"), "mixed-port: 7890\n").unwrap();
+
+        let mut cfg = HelmdConfig::default();
+        cfg.paths.box_path = dir.path().join("clash_box").to_string_lossy().into_owned();
+        cfg.paths.bin_path = script_path.to_string_lossy().into_owned();
+        cfg.paths.run_path = run_dir.to_string_lossy().into_owned();
+        cfg.paths.pid_file = run_dir.join("clash.pid").to_string_lossy().into_owned();
+        cfg.ipc.core_controller_unix = run_dir.join("core.sock").to_string_lossy().into_owned();
+
+        let mut core = MihomoCore::new(cfg)
+            .with_port_check(false)
+            .with_startup_timeout(Duration::from_secs(3));
+        let started_at = Instant::now();
+        let pid = core.start().expect("等待控制面 UDS 就绪应成功");
+        let elapsed = started_at.elapsed();
+
+        assert!(pid > 0);
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "不得被早期无关 socket 或未 listen 状态短路，实际耗时 {:?}",
+            elapsed
+        );
+        let ctl_sock = core.controller_socket_path();
+        assert!(ctl_sock.exists());
+        assert!(
+            UnixStream::connect(&ctl_sock).is_ok(),
+            "返回时控制面 UDS 必须已可连通"
+        );
+        let mode = fs::metadata(&ctl_sock).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode, 0o600,
+            "core.sock 必须统一收紧为 0600 以兼容 meow-rs 强校验，实际为 {mode:04o}"
+        );
+
+        core.stop().expect("停止模拟核心应成功");
+    }
+
+    #[test]
+    fn start_prevalidated_skips_validation_and_preserves_strip_reject() {
+        let dir = tempdir().expect("创建临时目录应成功");
+        let script_path = dir.path().join("mock_meow_prevalidated.py");
+        let script = r#"#!/usr/bin/env python3
+import os, signal, socket, sys, time
+
+args = sys.argv[1:]
+if "-t" in args:
+    sys.stderr.write("should not run -t during start_prevalidated\n")
+    sys.exit(1)
+
+sock_path = ""
+i = 0
+while i < len(args):
+    if args[i] == "--ext-ctl-unix" and i + 1 < len(args):
+        sock_path = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+ctl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ctl.bind(sock_path)
+ctl.listen(8)
+signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+signal.signal(signal.SIGINT, lambda _s, _f: sys.exit(0))
+time.sleep(30)
+"#;
+        fs::write(&script_path, script).unwrap();
+        let mut perms = fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).unwrap();
+
+        let clash_dir = dir.path().join("box").join("clash");
+        let run_dir = dir.path().join("run");
+        fs::create_dir_all(&clash_dir).unwrap();
+        fs::write(
+            clash_dir.join("config.yaml"),
+            "\
+mixed-port: 7890
+proxies:
+  - {name: Block, type: reject}
+proxy-groups:
+  - name: G
+    type: select
+    proxies:
+      - Block
+rules:
+  - MATCH,Block
+",
+        )
+        .unwrap();
+
+        let mut cfg = HelmdConfig::default();
+        cfg.core.engine = CoreEngine::Meow;
+        cfg.paths.box_path = dir.path().join("box").to_string_lossy().into_owned();
+        cfg.core.meow_bin_path = script_path.to_string_lossy().into_owned();
+        cfg.paths.run_path = run_dir.to_string_lossy().into_owned();
+        cfg.paths.pid_file = run_dir.join("clash.pid").to_string_lossy().into_owned();
+        cfg.ipc.core_controller_unix = run_dir.join("core.sock").to_string_lossy().into_owned();
+
+        let mut core = MihomoCore::new(cfg)
+            .with_port_check(false)
+            .with_startup_timeout(Duration::from_secs(3));
+
+        // 常规 start() 会走 -t 预检并失败
+        assert!(matches!(core.start(), Err(ProcError::ConfigCheckFailed(_))));
+
+        // start_prevalidated(true) 必须跳过 -t 预检，并保留 strip_reject=true 写入 meow.runtime.yaml
+        let pid = core
+            .start_prevalidated(true)
+            .expect("start_prevalidated 应跳过 -t 并成功启动");
+        assert!(pid > 0);
+        let runtime_yaml = fs::read_to_string(core.meow_runtime_yaml_path()).unwrap();
+        assert!(!runtime_yaml.contains("type: reject"));
+        assert!(runtime_yaml.contains("- REJECT"));
+        assert!(runtime_yaml.contains("MATCH,REJECT"));
+
+        core.stop().expect("停止模拟核心应成功");
     }
 }

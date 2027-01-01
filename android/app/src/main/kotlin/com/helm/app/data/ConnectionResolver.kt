@@ -39,6 +39,7 @@ data class ActiveConnectionUi(
     val chainSummary: String,
     val isDirect: Boolean,
     val isDnsHijack: Boolean = false,
+    val isReject: Boolean = false,
     val defaultMatchType: DynamicRuleMatchType,
     val defaultMatchTarget: String,
     val rootDomainTarget: String?,
@@ -179,7 +180,8 @@ object ConnectionResolver {
         }
         val chainSummary = item.chains.reversed().joinToString(" → ").ifBlank { "--" }
         val isDnsHijack = isDnsHijackChain(item.chains)
-        val isDirect = !isDnsHijack && isDirectChain(item.chains)
+        val isReject = !isDnsHijack && isRejectChain(item.chains)
+        val isDirect = !isDnsHijack && !isReject && isDirectChain(item.chains)
 
         val (defaultMatchType, defaultMatchTarget) = if (host.isNotBlank()) {
             DynamicRuleMatchType.DOMAIN to host
@@ -202,6 +204,7 @@ object ConnectionResolver {
             chainSummary = chainSummary,
             isDirect = isDirect,
             isDnsHijack = isDnsHijack,
+            isReject = isReject,
             defaultMatchType = defaultMatchType,
             defaultMatchTarget = defaultMatchTarget,
             rootDomainTarget = extractRootDomain(host),
@@ -296,6 +299,14 @@ object ConnectionResolver {
         chains.any { c ->
             val t = c.trim()
             t.contains("DNS_Hijack", ignoreCase = true) || t.equals("DNS", ignoreCase = true)
+        }
+
+    internal fun isRejectChain(chains: List<String>): Boolean =
+        chains.any { c ->
+            val t = c.trim()
+            t.equals("REJECT", ignoreCase = true) ||
+                t.equals("REJECT-DROP", ignoreCase = true) ||
+                t.contains("拦截")
         }
 
     internal fun isDirectChain(chains: List<String>): Boolean {

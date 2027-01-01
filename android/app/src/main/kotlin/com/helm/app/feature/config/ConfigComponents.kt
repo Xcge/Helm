@@ -250,6 +250,8 @@ fun SecurityAuthScreen(
             }
 
             // 3. 折叠：安全审计报告
+            val auditFindings = audit?.let { formatAuditFindings(it) }.orEmpty()
+            val auditHasWarnings = audit != null && (!audit.ok || auditFindings.isNotEmpty())
             HyperCollapsibleSection(
                 title = "安全审计报告",
                 expanded = auditExpanded,
@@ -257,7 +259,7 @@ fun SecurityAuthScreen(
                     auditExpanded = !auditExpanded
                     if (auditExpanded && audit == null) onRunAudit()
                 },
-                trailingText = audit?.let { if (it.ok) "通过" else "有提醒" },
+                trailingText = audit?.let { if (auditHasWarnings) "有提醒" else "通过" },
             ) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
                 Spacer(modifier = Modifier.height(10.dp))
@@ -267,7 +269,7 @@ fun SecurityAuthScreen(
                         fontSize = 12.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                } else if (audit.ok) {
+                } else if (!auditHasWarnings) {
                     Text(
                         text = "• 控制面收敛：仅本地私有通道监听\n• 端口一致性：核验通过\n• 防火墙基线：无暴露风险",
                         fontSize = 12.5.sp,
@@ -275,8 +277,7 @@ fun SecurityAuthScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
-                    val issues = (audit.portMismatches + audit.clashFindings + audit.helmdWarnings)
-                        .ifEmpty { listOf("发现潜在配置项风险") }
+                    val issues = auditFindings.ifEmpty { listOf("发现潜在配置项风险") }
                     Text(
                         text = issues.joinToString("\n") { "• $it" },
                         fontSize = 12.5.sp,
@@ -314,7 +315,8 @@ fun SourceEditorSheet(
     onDismiss: () -> Unit,
     onDryRun: () -> Unit,
     onCommit: () -> Unit,
-    onDismissAlert: () -> Unit,
+    @Suppress("UNUSED_PARAMETER")
+    onDismissAlert: () -> Unit = {},
     onNotify: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -416,51 +418,60 @@ fun SourceEditorSheet(
             }
         }
     }
+}
 
-    state.validationAlert?.let { alert ->
-        HyperDialog(
-            title = alert.title,
-            titleColor = HyperOsTokens.Danger,
-            onDismiss = onDismissAlert,
+/**
+ * 全局配置校验 / 授权白名单失败弹窗（在顶层渲染，避免二级页失败静默吞错或残留至编辑页形成幽灵弹窗）。
+ */
+@Composable
+fun ConfigValidationAlertDialog(
+    alert: ConfigValidationAlert?,
+    hasDraft: Boolean,
+    onDismiss: () -> Unit,
+) {
+    alert ?: return
+    HyperDialog(
+        title = alert.title,
+        titleColor = HyperOsTokens.Danger,
+        onDismiss = onDismiss,
+    ) {
+        Text(
+            text = validationAlertSubtitle(hasDraft),
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(HyperOsTokens.Danger.copy(alpha = 0.12f))
+                .padding(12.dp),
         ) {
             Text(
-                text = "原配置未受损，已保留当前草稿供修改",
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
+                text = alert.detail,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.5.sp,
+                color = HyperOsTokens.Danger,
             )
-            Spacer(modifier = Modifier.height(12.dp))
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(HyperOsTokens.Danger.copy(alpha = 0.12f))
-                    .padding(12.dp),
-            ) {
-                Text(
-                    text = alert.detail,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.5.sp,
-                    color = HyperOsTokens.Danger,
-                )
-            }
-            Spacer(modifier = Modifier.height(20.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primary)
-                    .clickable(onClick = onDismissAlert),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "知道了",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                )
-            }
+        }
+        Spacer(modifier = Modifier.height(20.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primary)
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "知道了",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
         }
     }
 }
@@ -481,6 +492,12 @@ fun ConfigRollbackConfirmDialog(
             onDismiss = onDismiss,
         )
     }
+}
+
+internal fun validationAlertSubtitle(hasDraft: Boolean): String = if (hasDraft) {
+    "原配置未受损，已保留当前草稿供修改"
+} else {
+    "原配置未受损，请检查原因后重试"
 }
 
 internal fun configTargetShortLabel(target: ConfigTarget): String = when (target) {
@@ -546,6 +563,9 @@ internal fun readImportedConfigFile(context: Context, uri: Uri): ImportReadResul
         ImportReadResult.Failure("读取文件失败：${err.message ?: "未知错误"}")
     }
 }
+
+internal fun formatAuditFindings(audit: ConfigAuditResult): List<String> =
+    audit.portMismatches + audit.clashFindings + audit.helmdWarnings.map { it.message }
 
 internal fun writeExportedConfigFile(context: Context, uri: Uri, content: String): Result<Unit> {
     return runCatching {

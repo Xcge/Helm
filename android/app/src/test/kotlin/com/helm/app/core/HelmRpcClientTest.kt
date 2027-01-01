@@ -182,6 +182,39 @@ class HelmRpcClientTest {
     }
 
     @Test
+    fun reconnectInBackgroundSchedulesAutoDisconnect() = runBlocking {
+        val server = FakePipeServer(TransportMode.UDS_DIRECT) { req, send ->
+            when (req.method) {
+                "hello" -> send(
+                    """{"v":1,"id":${req.id},"result":{"proto_ver":1,"daemon_ver":"8.2.0","caps":["tx_config"]}}""",
+                )
+                "ping.bg" -> send("""{"v":1,"id":${req.id},"result":{"ok":true}}""")
+            }
+        }
+
+        val client = HelmRpcClient(
+            primaryFactory = { server.openConnection() },
+            fallbackFactory = null,
+            ioDispatcher = Dispatchers.IO,
+            backgroundDisconnectDelayMs = 120L,
+        )
+
+        client.ensureConnected()
+        client.onAppBackground()
+        delay(260L)
+        assertEquals(ConnectionState.Disconnected, client.connectionState.value)
+
+        // 保持后台状态下若被意外触发建连，应自动再次调度延后断开兜底
+        val reconnected = client.ensureConnected()
+        assertEquals(TransportMode.UDS_DIRECT, reconnected.mode)
+        assertTrue(client.call("ping.bg").result.toString().contains("true"))
+
+        delay(260L)
+        assertEquals(ConnectionState.Disconnected, client.connectionState.value)
+        client.close()
+    }
+
+    @Test
     fun upgradesFromOfflineFallbackToUdsAutomaticallyOnceDaemonReady() = runBlocking {
         var daemonReady = false
         val primaryServer = FakePipeServer(TransportMode.UDS_DIRECT) { req, send ->

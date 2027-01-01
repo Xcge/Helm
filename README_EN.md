@@ -77,13 +77,13 @@ flowchart LR
   NET["Linux Netfilter<br/>TPROXY · Dual-Stack · Fast Gate"]
 
   APP <-->|"SO_PEERCRED + APK Sig Pin"| DAEMON
-  DAEMON <-->|"core.sock (0660)"| CORE
+  DAEMON <-->|"core.sock (0600)"| CORE
   DAEMON -->|"RulePlan IR"| NET
   CORE <--> NET
 ```
 
 - **Full-Mode Transparent Proxy & Instant Gate**: Supports **TPROXY (TCP+UDP)**, **REDIRECT (TCP)**, **TUN**, and **MIXED** modes over dual-stack IPv4/IPv6. `HELM_GATE` pauses/resumes proxying without restarting the core, with automatic rollback and `tether_offload` restoration on failure.
-- **Hardened Control Plane & Rootless UDS Auth**: `core.sock` (`0660 root:net_admin`), `config.yaml` / `helmd.toml` (`0640`), and `run/` (`0750`) eliminate unauthenticated `0.0.0.0:9090` exposure. The companion APK connects over SELinux `helmd_socket` (`/dev/.helm/helmd.sock`) using **`SO_PEERCRED` + pure-Rust APK Signature Scheme v2/v3 SHA-256 pinning**.
+- **Hardened Control Plane & Rootless UDS Auth**: `core.sock` (`0600 root:net_admin`), `config.yaml` / `helmd.toml` (`0640`), and `run/` (`0750`) eliminate unauthenticated `0.0.0.0:9090` exposure. The companion APK connects over SELinux `helmd_socket` (`/dev/.helm/helmd.sock`) using **`SO_PEERCRED` + pure-Rust APK Signature Scheme v2/v3 SHA-256 pinning**.
 - **Atomic Config Transactions**: **Proxy-group compat wrapping → typed / `-t` dry-run → 5 rolling snapshots → `fsync` + atomic `rename` → health-probe rollback**.
 
 ---
@@ -135,7 +135,7 @@ Helm_v8.2.0_release.zip
     ├── bin/
     │   ├── helmd                 # 1.5 MB (static musl, includes helmctl)
     │   ├── clash                 # 61.0 MB (Mihomo ARM64 primary core)
-    │   └── meow                  # 17.1 MB (Meow-RS ARM64 performance core)
+    │   └── meow                  # 17.4 MB (Meow-RS ARM64 performance core)
     └── clash/
         ├── config.yaml           # Default config template
         ├── ASN.mmdb              # 9.9 MB (ASN database)
@@ -189,4 +189,4 @@ Outputs: `dist/Helm_v8.2.0_release_<YYYYMMDD_HHMMSS>.zip` and `dist/Helm_8.2.0_<
 
 - Provided strictly for educational, research, and lawful personal networking use. Users are responsible for complying with local laws and service agreements.
 - Back up your device data before modifying Root modules or network rules.
-- Licensed under **GNU General Public License v3.0 ([LICENSE](./LICENSE))**. Credits to [GitMetaio/Surfing](https://github.com/GitMetaio/Surfing) and [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo).
+- Licensed under **GNU General Public License v3.0 ([LICENSE](./LICENSE))**. Credits to [GitMetaio/Surfing](https://github.com/GitMetaio/Surfing), [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo), and [meow-rs](https://github.com/meow-rs/meow-rs).

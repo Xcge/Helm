@@ -644,6 +644,17 @@ impl HelmdConfig {
         }
 
         // 业务冲突提醒（非阻断）
+        if self.hotspot.tether_offload != self.hotspot.effective_tether_offload() {
+            warnings.push(ConfigWarning {
+                code: "W_TETHER_OFFLOAD_DERIVED".to_string(),
+                message: format!(
+                    "`hotspot.tether_offload = {}` 将被共享代理开关自动覆盖，运行时实际生效值为 `{}`",
+                    self.hotspot.tether_offload,
+                    self.hotspot.effective_tether_offload()
+                ),
+            });
+        }
+
         let uses_tun =
             self.proxy.mode == ProxyMode::Core || self.proxy.method == ProxyMethod::Mixed;
         if uses_tun && self.network_control.enable && self.network_control.bypass_via_iptables {

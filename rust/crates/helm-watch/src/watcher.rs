@@ -111,20 +111,40 @@ mod platform {
     use std::mem::MaybeUninit;
     use std::os::fd::OwnedFd;
     use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
     use std::time::Duration;
 
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
-    use rustix::fs::inotify::{self, CreateFlags, Reader, WatchFlags};
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
 
     use super::{WatchError, WatchEvent, WatchPaths};
     use crate::netlink::NetlinkAddrMonitor;
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum DirRole {
         Module,
         Hosts,
         Packages,
         MiscNet,
+    }
+
+    impl DirRole {
+        fn dir<'a>(self, paths: &'a WatchPaths) -> &'a Path {
+            match self {
+                Self::Module => &paths.module_dir,
+                Self::Hosts => &paths.hosts_dir,
+                Self::Packages => &paths.packages_dir,
+                Self::MiscNet => &paths.misc_net_dir,
+            }
+        }
+    }
+
+    fn watch_flags() -> WatchFlags {
+        WatchFlags::CREATE
+            | WatchFlags::DELETE
+            | WatchFlags::CLOSE_WRITE
+            | WatchFlags::MOVED_TO
+            | WatchFlags::MOVED_FROM
     }
 
     /// Linux 原生 `inotify` + `NETLINK_ROUTE` 统一事件监听器（零 `unsafe`、空载 0% CPU 阻塞在 `poll`）。
@@ -142,18 +162,15 @@ mod platform {
                 .map_err(std::io::Error::from)?;
             let mut wd_roles = HashMap::new();
 
-            let flags = WatchFlags::CREATE
-                | WatchFlags::DELETE
-                | WatchFlags::CLOSE_WRITE
-                | WatchFlags::MOVED_TO
-                | WatchFlags::MOVED_FROM;
+            let flags = watch_flags();
 
-            for (dir, role) in [
-                (&paths.module_dir, DirRole::Module),
-                (&paths.hosts_dir, DirRole::Hosts),
-                (&paths.packages_dir, DirRole::Packages),
-                (&paths.misc_net_dir, DirRole::MiscNet),
+            for role in [
+                DirRole::Module,
+                DirRole::Hosts,
+                DirRole::Packages,
+                DirRole::MiscNet,
             ] {
+                let dir = role.dir(&paths);
                 if dir.exists() {
                     if let Ok(wd) = inotify::add_watch(&fd, dir, flags) {
                         wd_roles.insert(wd, role);
@@ -184,7 +201,7 @@ mod platform {
                 tv_nsec: timeout.subsec_nanos() as i64,
             };
 
-            let (inotify_ready, netlink_ready) = if let Some(ref nl) = self.netlink {
+            let (inotify_ready, netlink_revents) = if let Some(ref nl) = self.netlink {
                 let mut poll_fds = [
                     PollFd::new(&self.fd, PollFlags::IN),
                     PollFd::new(nl, PollFlags::IN),
@@ -199,10 +216,7 @@ mod platform {
                 if n == 0 {
                     return Ok(Vec::new());
                 }
-                (
-                    !poll_fds[0].revents().is_empty(),
-                    !poll_fds[1].revents().is_empty(),
-                )
+                (!poll_fds[0].revents().is_empty(), poll_fds[1].revents())
             } else {
                 let mut poll_fds = [PollFd::new(&self.fd, PollFlags::IN)];
                 let n = loop {
@@ -215,18 +229,24 @@ mod platform {
                 if n == 0 {
                     return Ok(Vec::new());
                 }
-                (!poll_fds[0].revents().is_empty(), false)
+                (!poll_fds[0].revents().is_empty(), PollFlags::empty())
             };
 
             let mut out = Vec::new();
+            let mut ignored_wds: Vec<(i32, DirRole)> = Vec::new();
             if inotify_ready {
                 let mut reader = Reader::new(&self.fd, &mut self.buf);
                 loop {
                     match reader.next() {
                         Ok(ev) => {
-                            let Some(&role) = self.wd_roles.get(&ev.wd()) else {
+                            let wd = ev.wd();
+                            let Some(&role) = self.wd_roles.get(&wd) else {
                                 continue;
                             };
+                            if ev.events().contains(ReadFlags::IGNORED) {
+                                ignored_wds.push((wd, role));
+                                continue;
+                            }
                             let name_str = ev
                                 .file_name()
                                 .map(|c| {
@@ -271,9 +291,43 @@ mod platform {
                 }
             }
 
-            if netlink_ready {
-                if let Some(ref mut nl) = self.netlink {
-                    out.extend(nl.drain_events()?);
+            // IN_IGNORED 自动重挂 watch（例如被监听目录被原子替换/重建后恢复监听）
+            if !ignored_wds.is_empty() {
+                let flags = watch_flags();
+                for (old_wd, role) in ignored_wds {
+                    if self.wd_roles.get(&old_wd).copied() == Some(role) {
+                        self.wd_roles.remove(&old_wd);
+                    }
+                    let dir = role.dir(&self.paths);
+                    if dir.exists() {
+                        if let Ok(new_wd) = inotify::add_watch(&self.fd, dir, flags) {
+                            self.wd_roles.insert(new_wd, role);
+                        }
+                    }
+                }
+            }
+
+            // Netlink 异常隔离：捕获错误且不丢弃已读 out；遇到 POLLERR/POLLHUP 或读取失败时尝试重建，
+            // 重建失败置 None 降级保活 4 路 inotify
+            if !netlink_revents.is_empty() {
+                let fatal_poll =
+                    netlink_revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
+                let need_recreate = if fatal_poll {
+                    true
+                } else if let Some(ref mut nl) = self.netlink {
+                    match nl.drain_events() {
+                        Ok(events) => {
+                            out.extend(events);
+                            false
+                        }
+                        Err(_) => true,
+                    }
+                } else {
+                    false
+                };
+
+                if need_recreate {
+                    self.netlink = NetlinkAddrMonitor::open().ok();
                 }
             }
 

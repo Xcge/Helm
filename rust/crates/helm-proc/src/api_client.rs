@@ -304,6 +304,8 @@ impl MihomoApiClient {
     }
 
     /// 热重载 `config.yaml`（`PUT /configs?force=true`）。
+    /// `PUT /configs?force=true`：向核心提交热重载。
+    /// 热重载时核心可能同步拉取数百 KB 远程订阅，此处放宽读超时至 30s 防止弱网误判回滚。
     pub fn reload_config(&self, config_path: &str, force: bool) -> Result<(), ApiError> {
         let path = if force {
             "/configs?force=true"
@@ -311,7 +313,10 @@ impl MihomoApiClient {
             "/configs"
         };
         let payload = json!({ "path": config_path }).to_string();
-        let resp = self.request("PUT", path, &BTreeMap::new(), Some(&payload))?;
+        let client = self
+            .clone()
+            .with_timeout(self.timeout.max(Duration::from_secs(30)));
+        let resp = client.request("PUT", path, &BTreeMap::new(), Some(&payload))?;
         if !(200..300).contains(&resp.status) {
             return Err(ApiError::HttpStatus {
                 status: resp.status,
@@ -334,7 +339,7 @@ impl MihomoApiClient {
         req_buf.push_str("Host: localhost\r\n");
         req_buf.push_str("Upgrade: websocket\r\n");
         req_buf.push_str("Connection: Upgrade\r\n");
-        req_buf.push_str("Sec-WebSocket-Key: c3VyZmQtd3MtY2xpZW50LTE2\r\n");
+        req_buf.push_str("Sec-WebSocket-Key: aGVsbWQtd3MtY2xpZW50IQ==\r\n");
         req_buf.push_str("Sec-WebSocket-Version: 13\r\n");
         if let MihomoEndpoint::Loopback {
             secret: Some(sec), ..
@@ -591,7 +596,7 @@ impl MihomoWsStream {
     }
 
     fn send_masked_pong(&mut self, payload: &[u8]) -> std::io::Result<()> {
-        let mask_key = [0x53u8, 0x75, 0x72, 0x66];
+        let mask_key = [0x48u8, 0x65, 0x6C, 0x6D];
         let mut frame = Vec::with_capacity(6 + payload.len());
         frame.push(0x8A); // FIN=1, opcode=Pong
         frame.push(0x80 | (payload.len() as u8));

@@ -14,13 +14,91 @@ object SubscriptionSettingsPatcher {
     private const val PROVIDER_EXTRA = "3.额外地址"
 
     private val PROVIDER_HEADER_REGEX = Regex("""^(\s*)(["']?)(1\.主要地址|2\.备用地址|3\.额外地址)\2\s*:\s*(?:#.*)?$""")
-    private val URL_LINE_REGEX = Regex("""^(\s*url\s*:\s*)(.+?)(\s*(?:#.*)?)$""")
+    private val URL_PREFIX_REGEX = Regex("""^(\s*url\s*:\s*)(.*)$""")
+
+    private data class ParsedYamlUrlLine(
+        val prefix: String,
+        val rawValue: String,
+        val trailing: String,
+    )
 
     data class ParsedSubscriptions(
         val mainUrl: String = "",
         val backupUrl: String = "",
         val extraUrl: String = "",
     )
+
+    /**
+     * 引号感知的 YAML `url:` 键值与行尾注释拆分器：
+     * - 双引号 / 单引号值内部允许任意 `#` 字符，引号闭合后的空白与 `# ...` 归为 `trailing`；
+     * - 无引号标量仅在 `#` 位于首字符或前一位为空白时视作行尾注释，保留 URL 中的 `#fragment`（如 `#MyAirport`）。
+     */
+    internal fun splitYamlKeyValueAndComment(line: String): Triple<String, String, String>? {
+        val m = URL_PREFIX_REGEX.matchEntire(line) ?: return null
+        val prefix = m.groupValues[1]
+        val rest = m.groupValues[2]
+        if (rest.isEmpty()) return Triple(prefix, "", "")
+
+        val (rawValue, trailing) = splitScalarAndComment(rest)
+        return Triple(prefix, rawValue, trailing)
+    }
+
+    private fun parseUrlLine(line: String): ParsedYamlUrlLine? {
+        val (prefix, rawValue, trailing) = splitYamlKeyValueAndComment(line) ?: return null
+        return ParsedYamlUrlLine(prefix = prefix, rawValue = rawValue, trailing = trailing)
+    }
+
+    private fun splitScalarAndComment(rest: String): Pair<String, String> {
+        val first = rest[0]
+        if (first == '"') {
+            var i = 1
+            var escaped = false
+            while (i < rest.length) {
+                val ch = rest[i]
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    return rest.substring(0, i + 1) to rest.substring(i + 1)
+                }
+                i++
+            }
+            return rest.trimEnd() to rest.substring(rest.trimEnd().length)
+        }
+        if (first == '\'') {
+            var i = 1
+            while (i < rest.length) {
+                if (rest[i] == '\'') {
+                    if (i + 1 < rest.length && rest[i + 1] == '\'') {
+                        i += 2
+                        continue
+                    }
+                    return rest.substring(0, i + 1) to rest.substring(i + 1)
+                }
+                i++
+            }
+            return rest.trimEnd() to rest.substring(rest.trimEnd().length)
+        }
+
+        // 无引号标量：仅当 `#` 位于首字符或紧跟空白字符后才作为 YAML 行尾注释
+        var commentStart = -1
+        for (i in rest.indices) {
+            if (rest[i] == '#' && (i == 0 || rest[i - 1].isWhitespace())) {
+                commentStart = i
+                break
+            }
+        }
+        return if (commentStart >= 0) {
+            val beforeComment = rest.substring(0, commentStart)
+            val valuePart = beforeComment.trimEnd()
+            val trailingPart = rest.substring(valuePart.length)
+            valuePart to trailingPart
+        } else {
+            val valuePart = rest.trimEnd()
+            valuePart to rest.substring(valuePart.length)
+        }
+    }
 
     /** 从 `# 订阅地址相关` 区块提取主/备用/额外 3 条订阅链接（占位文案自动转为空字符串）。 */
     fun parseSubscriptionsFromSubBlock(subBlock: String): ParsedSubscriptions {
@@ -29,6 +107,7 @@ object SubscriptionSettingsPatcher {
         var extra = ""
         var currentProvider: String? = null
         var providerIndent = -1
+        var providerChildIndent = -1
 
         for (line in subBlock.lines()) {
             val trimmed = line.trim()
@@ -39,25 +118,34 @@ object SubscriptionSettingsPatcher {
             if (headerMatch != null) {
                 currentProvider = headerMatch.groupValues[3]
                 providerIndent = indent
+                providerChildIndent = -1
                 continue
             }
 
             if (currentProvider != null && indent <= providerIndent) {
                 currentProvider = null
                 providerIndent = -1
+                providerChildIndent = -1
             }
 
             if (currentProvider != null) {
-                val urlMatch = URL_LINE_REGEX.matchEntire(line)
-                if (urlMatch != null) {
-                    val raw = unquoteYamlScalar(urlMatch.groupValues[2].trim())
-                    val cleaned = if (raw == DEFAULT_SUB_PLACEHOLDER) "" else raw
-                    when (currentProvider) {
-                        PROVIDER_MAIN -> main = cleaned
-                        PROVIDER_BACKUP -> backup = cleaned
-                        PROVIDER_EXTRA -> extra = cleaned
+                if (providerChildIndent == -1) {
+                    providerChildIndent = indent
+                }
+                // 仅匹配 provider 首级子键缩进的 url:，跳过 health-check.url 等更深层嵌套键
+                if (indent == providerChildIndent) {
+                    val parsed = parseUrlLine(line)
+                    if (parsed != null) {
+                        val raw = unquoteYamlScalar(parsed.rawValue.trim())
+                        val cleaned = if (raw == DEFAULT_SUB_PLACEHOLDER) "" else raw
+                        when (currentProvider) {
+                            PROVIDER_MAIN -> main = cleaned
+                            PROVIDER_BACKUP -> backup = cleaned
+                            PROVIDER_EXTRA -> extra = cleaned
+                        }
+                        currentProvider = null
+                        providerChildIndent = -1
                     }
-                    currentProvider = null
                 }
             }
         }
@@ -88,6 +176,7 @@ object SubscriptionSettingsPatcher {
 
         var currentProvider: String? = null
         var providerIndent = -1
+        var providerChildIndent = -1
 
         for (i in lines.indices) {
             val line = lines[i]
@@ -99,22 +188,28 @@ object SubscriptionSettingsPatcher {
             if (headerMatch != null) {
                 currentProvider = headerMatch.groupValues[3]
                 providerIndent = indent
+                providerChildIndent = -1
                 continue
             }
 
             if (currentProvider != null && indent <= providerIndent) {
                 currentProvider = null
                 providerIndent = -1
+                providerChildIndent = -1
             }
 
             if (currentProvider != null) {
-                val urlMatch = URL_LINE_REGEX.matchEntire(line)
-                if (urlMatch != null) {
-                    val replacement = targets[currentProvider] ?: DEFAULT_SUB_PLACEHOLDER
-                    val prefix = urlMatch.groupValues[1]
-                    val suffix = urlMatch.groupValues[3]
-                    lines[i] = "$prefix${quoteYamlDouble(replacement)}$suffix"
-                    currentProvider = null
+                if (providerChildIndent == -1) {
+                    providerChildIndent = indent
+                }
+                if (indent == providerChildIndent) {
+                    val parsed = parseUrlLine(line)
+                    if (parsed != null) {
+                        val replacement = targets[currentProvider] ?: DEFAULT_SUB_PLACEHOLDER
+                        lines[i] = "${parsed.prefix}${quoteYamlDouble(replacement)}${parsed.trailing}"
+                        currentProvider = null
+                        providerChildIndent = -1
+                    }
                 }
             }
         }
@@ -173,6 +268,8 @@ object SubscriptionSettingsPatcher {
 
         var inProviders = false
         var providersIndent = -1
+        var providerNameIndent = -1
+        var providerChildIndent = -1
         for (i in lines.indices) {
             val line = lines[i]
             val trimmed = line.trim()
@@ -183,20 +280,34 @@ object SubscriptionSettingsPatcher {
                 if (trimmed.startsWith("proxy-providers:")) {
                     inProviders = true
                     providersIndent = indent
+                    providerNameIndent = -1
+                    providerChildIndent = -1
                 }
                 continue
             }
 
             if (indent <= providersIndent) {
                 inProviders = false
+                providerNameIndent = -1
+                providerChildIndent = -1
                 continue
             }
 
-            val urlMatch = URL_LINE_REGEX.matchEntire(line)
-            if (urlMatch != null) {
-                val prefix = urlMatch.groupValues[1]
-                val suffix = urlMatch.groupValues[3]
-                lines[i] = "$prefix\"$REDACTED_SUB_PLACEHOLDER\"$suffix"
+            if (providerNameIndent == -1 || indent <= providerNameIndent) {
+                providerNameIndent = indent
+                providerChildIndent = -1
+                continue
+            }
+
+            if (providerChildIndent == -1) {
+                providerChildIndent = indent
+            }
+
+            if (indent == providerChildIndent) {
+                val parsed = parseUrlLine(line)
+                if (parsed != null) {
+                    lines[i] = "${parsed.prefix}\"$REDACTED_SUB_PLACEHOLDER\"${parsed.trailing}"
+                }
             }
         }
 
@@ -227,7 +338,7 @@ object SubscriptionSettingsPatcher {
                 continue
             }
 
-            if (indent <= groupIndent && trimmed.startsWith("- ")) {
+            if (indent < groupIndent || (indent == groupIndent && trimmed.startsWith("- "))) {
                 break
             }
 
@@ -239,7 +350,7 @@ object SubscriptionSettingsPatcher {
                 continue
             }
 
-            if (indent <= proxiesIndent && !trimmed.startsWith("- ")) {
+            if (indent < proxiesIndent || (indent == proxiesIndent && !trimmed.startsWith("- "))) {
                 break
             }
             if (trimmed.startsWith("- ")) {
@@ -254,9 +365,29 @@ object SubscriptionSettingsPatcher {
 
     private fun unquoteYamlScalar(raw: String): String {
         if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
-            return raw.substring(1, raw.length - 1)
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
+            val inner = raw.substring(1, raw.length - 1)
+            val sb = StringBuilder(inner.length)
+            var i = 0
+            while (i < inner.length) {
+                val ch = inner[i]
+                if (ch == '\\' && i + 1 < inner.length) {
+                    when (val next = inner[i + 1]) {
+                        '\\' -> sb.append('\\')
+                        '"' -> sb.append('"')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        else -> {
+                            sb.append('\\')
+                            sb.append(next)
+                        }
+                    }
+                    i += 2
+                } else {
+                    sb.append(ch)
+                    i++
+                }
+            }
+            return sb.toString()
         }
         if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) {
             return raw.substring(1, raw.length - 1).replace("''", "'")
@@ -268,6 +399,8 @@ object SubscriptionSettingsPatcher {
         val escaped = value
             .replace("\\", "\\\\")
             .replace("\"", "\\\"")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
         return "\"$escaped\""
     }
 }

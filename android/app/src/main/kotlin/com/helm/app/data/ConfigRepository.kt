@@ -180,18 +180,20 @@ class ConfigRepository(
             add(Triple("routing", "bypass_ike_natt", settings.bypassIkeNatt.toString()))
         }
 
-        val expectedSha = settings.sha256.takeIf { it.isNotBlank() } ?: current.sha256
         val patched = HelmdTomlPatcher.patchValues(current.content, updates)
         rpcClient.applyConfigTx(
             ConfigTxApplyParams(
                 target = ConfigTarget.HELMD,
                 content = patched,
-                expectedSha256 = expectedSha,
+                expectedSha256 = current.sha256,
                 reason = reason,
             ),
         )
 
         val status = runSuspendCatching { rpcClient.getStatus() }.getOrNull()
+        if (!settings.wifiControlEnable) {
+            runSuspendCatching { rpcClient.firewallAction("bypass_disable") }
+        }
         if (status?.firewallPhase == FirewallPhase.READY) {
             rpcClient.firewallAction("renew")
         }

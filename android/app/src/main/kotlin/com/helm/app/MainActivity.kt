@@ -58,7 +58,9 @@ import com.helm.app.core.designsystem.HyperMotionTokens
 import com.helm.app.core.designsystem.HyperToastHost
 import com.helm.app.core.designsystem.LocalMotionReduced
 import com.helm.app.core.designsystem.HelmTheme
+import com.helm.app.feature.config.ConfigValidationAlertDialog
 import com.helm.app.feature.config.ConfigViewModel
+import com.helm.app.feature.config.EditorMode
 import com.helm.app.feature.config.SecurityAuthScreen
 import com.helm.app.feature.config.SubscriptionSettingsScreen
 import com.helm.app.feature.diagnostics.DiagnosticsScreen
@@ -364,6 +366,7 @@ private fun HelmMainShell(
                             onDismissConfigAlert = configVm::dismissValidationAlert,
                             onNotifyConfigMessage = configVm::postMessage,
                             onRefreshCoreEngines = diagVm::refreshCoreEngines,
+                            onEnsureFirewallChecked = diagVm::ensureFirewallChecked,
                             onRequestSwitchCore = diagVm::requestSwitchCore,
                             onDismissSwitchCoreDialog = diagVm::dismissSwitchCoreDialog,
                             onConfirmSwitchCore = diagVm::confirmSwitchCore,
@@ -386,10 +389,15 @@ private fun HelmMainShell(
                     MainTab.DIAG -> {
                         diagVm.refreshRuntimeStatus()
                         diagVm.refreshCoreEnginesIfSupported()
+                        diagVm.ensureFirewallChecked()
                         rulesVm.ensureRuleProvidersLoaded()
                         configVm.refreshIpcWhitelist()
                     }
-                    else -> Unit
+                    MainTab.RULES -> {
+                        if (rulesVm.uiState.value.activeSubTab == com.helm.app.feature.rules.RulesSubTab.RULES_AND_NETWORK) {
+                            rulesVm.loadWifiAndHotspot()
+                        }
+                    }
                 }
             },
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -413,17 +421,32 @@ private fun HelmMainShell(
                 onReload = configVm::loadSubscriptionForm,
                 onUpdateForm = configVm::updateSubscriptionForm,
                 onSave = {
-                    configVm.saveSubscriptionForm(onCommitted = { overviewVm.refresh() })
+                    configVm.saveSubscriptionForm(
+                        onCommitted = {
+                            overviewVm.refresh()
+                            nodesVm.refresh()
+                        },
+                    )
                 },
                 onImportFile = configVm::validateImportedFileForSettings,
                 onConfirmImport = {
-                    configVm.confirmPendingImport(onCommitted = { overviewVm.refresh() })
+                    configVm.confirmPendingImport(
+                        onCommitted = {
+                            overviewVm.refresh()
+                            nodesVm.refresh()
+                        },
+                    )
                 },
                 onDismissImport = configVm::dismissPendingImport,
                 onPrepareExport = configVm::buildExportContent,
                 onRequestRollback = configVm::requestRollback,
                 onConfirmRollback = {
-                    configVm.confirmRollback(onCommitted = { overviewVm.refresh() })
+                    configVm.confirmRollback(
+                        onCommitted = {
+                            overviewVm.refresh()
+                            nodesVm.refresh()
+                        },
+                    )
                 },
                 onDismissRollback = configVm::dismissRollbackDialog,
                 onNotify = configVm::postMessage,
@@ -451,6 +474,9 @@ private fun HelmMainShell(
             )
         }
 
+        // 全局配置校验 / 授权失败弹窗（上移顶层，避免安全与授权页失败静默吞错及残留幽灵弹窗）
+        ConfigValidationAlertOverlay(configVm = configVm)
+
         // 悬浮 Toast（自动避让底部毛玻璃胶囊，同步浅/深毛玻璃态）
         HyperToastHost(
             hostState = snackbarHostState,
@@ -458,6 +484,16 @@ private fun HelmMainShell(
             modifier = Modifier.align(Alignment.BottomCenter),
         )
     }
+}
+
+@Composable
+private fun ConfigValidationAlertOverlay(configVm: ConfigViewModel) {
+    val configState by configVm.uiState.collectAsStateWithLifecycle()
+    ConfigValidationAlertDialog(
+        alert = configState.validationAlert,
+        hasDraft = configState.editorMode != EditorMode.NONE,
+        onDismiss = configVm::dismissValidationAlert,
+    )
 }
 
 @Composable

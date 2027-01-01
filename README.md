@@ -77,13 +77,13 @@ flowchart LR
   NET["Linux Netfilter<br/>TPROXY · 双栈 · 毫秒门控"]
 
   APP <-->|"SO_PEERCRED + APK 验签"| DAEMON
-  DAEMON <-->|"core.sock (0660)"| CORE
+  DAEMON <-->|"core.sock (0600)"| CORE
   DAEMON -->|"RulePlan IR"| NET
   CORE <--> NET
 ```
 
 - **全模式透明代理与毫秒门控**：支持 **TPROXY（TCP+UDP）**、**REDIRECT（TCP）**、**TUN**、**MIXED** 与 IPv4/IPv6 双栈接管；通过 `HELM_GATE` 瞬时放行/恢复且核心零重启，异常自动回滚并复原 `tether_offload`。
-- **生产级安全收敛**：`core.sock`（`0660 root:net_admin`）、`config.yaml` / `helmd.toml`（`0640`）、`run/`（`0750`），杜绝 `0.0.0.0:9090` 无鉴权暴露；APK 通过 SELinux `helmd_socket` 直连 `/dev/.helm/helmd.sock`，内核 **`SO_PEERCRED` + 纯 Rust APK v2/v3 证书 SHA-256** 双因子鉴权，日常免 Root 使用。
+- **生产级安全收敛**：`core.sock`（`0600 root:net_admin`）、`config.yaml` / `helmd.toml`（`0640`）、`run/`（`0750`），杜绝 `0.0.0.0:9090` 无鉴权暴露；APK 通过 SELinux `helmd_socket` 直连 `/dev/.helm/helmd.sock`，内核 **`SO_PEERCRED` + 纯 Rust APK v2/v3 证书 SHA-256** 双因子鉴权，日常免 Root 使用。
 - **原子配置事务**：**通用策略组兼容包壳 → 强类型 / `-t` 预检 → 最多 5 份快照 → `fsync` + 原子 `rename` → 探活失败自动回滚**。
 
 ---
@@ -135,7 +135,7 @@ Helm_v8.2.0_release.zip
     ├── bin/
     │   ├── helmd                 # 1.5 MB（静态 musl，含 helmctl）
     │   ├── clash                 # 61.0 MB（Mihomo ARM64 主核）
-    │   └── meow                  # 17.1 MB（Meow-RS ARM64 性能核）
+    │   └── meow                  # 17.4 MB（Meow-RS ARM64 性能核）
     └── clash/
         ├── config.yaml           # 默认配置模板
         ├── ASN.mmdb              # 9.9 MB（IP 归属数据库）

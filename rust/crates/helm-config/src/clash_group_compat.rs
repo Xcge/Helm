@@ -166,18 +166,30 @@ pub fn ensure_dynamic_rules_in_clash_yaml(yaml: &str) -> ClashNormalizeOutcome {
         has_proxy_provider,
         has_perm_direct_provider,
         has_perm_proxy_provider,
+        rp_entry_indent,
+        rp_child_indent,
     ) = {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         if let Some((start, end)) = find_top_level_section(&refs, "rule-providers") {
             let block = &refs[start + 1..end];
+            let (entry_indent, child_indent) = detect_mapping_indents(block);
             (
                 section_has_mapping_key(block, DYNAMIC_DIRECT_PROVIDER),
                 section_has_mapping_key(block, DYNAMIC_PROXY_PROVIDER),
                 section_has_mapping_key(block, PERMANENT_DIRECT_PROVIDER),
                 section_has_mapping_key(block, PERMANENT_PROXY_PROVIDER),
+                entry_indent,
+                child_indent,
             )
         } else {
-            (false, false, false, false)
+            (
+                false,
+                false,
+                false,
+                false,
+                "  ".to_string(),
+                "    ".to_string(),
+            )
         }
     };
 
@@ -189,43 +201,48 @@ pub fn ensure_dynamic_rules_in_clash_yaml(yaml: &str) -> ClashNormalizeOutcome {
         let mut to_insert = Vec::new();
         if !has_direct_provider {
             to_insert.extend([
-                format!("  {DYNAMIC_DIRECT_PROVIDER}:"),
-                "    type: file".to_string(),
-                "    behavior: classical".to_string(),
-                "    format: text".to_string(),
-                "    path: ./etc/dynamic_direct.list".to_string(),
+                format!("{rp_entry_indent}{DYNAMIC_DIRECT_PROVIDER}:"),
+                format!("{rp_child_indent}type: file"),
+                format!("{rp_child_indent}behavior: classical"),
+                format!("{rp_child_indent}format: text"),
+                format!("{rp_child_indent}path: ./etc/dynamic_direct.list"),
             ]);
         }
         if !has_proxy_provider {
             to_insert.extend([
-                format!("  {DYNAMIC_PROXY_PROVIDER}:"),
-                "    type: file".to_string(),
-                "    behavior: classical".to_string(),
-                "    format: text".to_string(),
-                "    path: ./etc/dynamic_proxy.list".to_string(),
+                format!("{rp_entry_indent}{DYNAMIC_PROXY_PROVIDER}:"),
+                format!("{rp_child_indent}type: file"),
+                format!("{rp_child_indent}behavior: classical"),
+                format!("{rp_child_indent}format: text"),
+                format!("{rp_child_indent}path: ./etc/dynamic_proxy.list"),
             ]);
         }
         if !has_perm_direct_provider {
             to_insert.extend([
-                format!("  {PERMANENT_DIRECT_PROVIDER}:"),
-                "    type: file".to_string(),
-                "    behavior: classical".to_string(),
-                "    format: text".to_string(),
-                "    path: ./etc/permanent_direct.list".to_string(),
+                format!("{rp_entry_indent}{PERMANENT_DIRECT_PROVIDER}:"),
+                format!("{rp_child_indent}type: file"),
+                format!("{rp_child_indent}behavior: classical"),
+                format!("{rp_child_indent}format: text"),
+                format!("{rp_child_indent}path: ./etc/permanent_direct.list"),
             ]);
         }
         if !has_perm_proxy_provider {
             to_insert.extend([
-                format!("  {PERMANENT_PROXY_PROVIDER}:"),
-                "    type: file".to_string(),
-                "    behavior: classical".to_string(),
-                "    format: text".to_string(),
-                "    path: ./etc/permanent_proxy.list".to_string(),
+                format!("{rp_entry_indent}{PERMANENT_PROXY_PROVIDER}:"),
+                format!("{rp_child_indent}type: file"),
+                format!("{rp_child_indent}behavior: classical"),
+                format!("{rp_child_indent}format: text"),
+                format!("{rp_child_indent}path: ./etc/permanent_proxy.list"),
             ]);
         }
 
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         if let Some((rp_start, _rp_end)) = find_top_level_section(&refs, "rule-providers") {
+            let trimmed_header = strip_inline_comment(&lines[rp_start]).trim();
+            if trimmed_header != "rule-providers:" {
+                let comment = extract_trailing_comment(&lines[rp_start]);
+                lines[rp_start] = format!("rule-providers:{comment}");
+            }
             let insert_at = rp_start + 1;
             lines.splice(insert_at..insert_at, to_insert);
         } else if let Some((rules_start, _)) = find_top_level_section(&refs, "rules") {
@@ -588,6 +605,13 @@ fn maybe_wrap_group_item(
     outer_existing_keys.insert("name".to_string());
     outer_existing_keys.insert("type".to_string());
 
+    // 预收集条目自身的显式键名，确保 `<<: *Anchor` 写在显式字段之前时也不会展开已被覆盖的同名键（如重复 `filter:`）
+    let explicit_keys: BTreeSet<&str> = fields
+        .iter()
+        .filter(|f| f.key != "<<")
+        .map(|f| f.key.as_str())
+        .collect();
+
     for field in &fields {
         match field.key.as_str() {
             "name" | "type" | "url" | "interval" | "tolerance" | "lazy" | "hidden" => {}
@@ -615,7 +639,9 @@ fn maybe_wrap_group_item(
                 } else {
                     for m in &merge_names {
                         for inherited in collect_safe_outer_fields_from_anchor(m, anchors, 0) {
-                            if outer_existing_keys.insert(inherited.key.clone()) {
+                            if !explicit_keys.contains(inherited.key.as_str())
+                                && outer_existing_keys.insert(inherited.key.clone())
+                            {
                                 outer_lines.extend(reindent_field_lines(
                                     &inherited.lines,
                                     item.indent + 2,
@@ -816,14 +842,22 @@ fn collect_safe_outer_fields_from_anchor(
 
 fn find_top_level_section(lines: &[&str], key: &str) -> Option<(usize, usize)> {
     let mut start = None;
+    let prefix = format!("{key}:");
     for (i, line) in lines.iter().enumerate() {
         if line.starts_with(' ') || line.starts_with('\t') {
             continue;
         }
         let trimmed = strip_inline_comment(line).trim();
-        if trimmed == format!("{key}:") {
+        if trimmed == prefix {
             start = Some(i);
             break;
+        }
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let val = rest.trim();
+            if val == "{}" || val == "[]" {
+                start = Some(i);
+                break;
+            }
         }
     }
     let start_idx = start?;
@@ -1111,6 +1145,36 @@ fn detect_rules_indent(rules_block: &[&str]) -> String {
         }
     }
     "  ".to_string()
+}
+
+fn detect_mapping_indents(block: &[&str]) -> (String, String) {
+    let mut entry_indent: Option<usize> = None;
+    let mut child_indent: Option<usize> = None;
+    for line in block {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = leading_spaces(line);
+        if indent == 0 {
+            continue;
+        }
+        match entry_indent {
+            None => entry_indent = Some(indent),
+            Some(base) if indent < base => {
+                child_indent = Some(base);
+                entry_indent = Some(indent);
+            }
+            Some(base) if indent > base && child_indent.is_none() => {
+                child_indent = Some(indent);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let base = entry_indent.unwrap_or(2);
+    let child = child_indent.unwrap_or(base + 2);
+    (" ".repeat(base), " ".repeat(child))
 }
 
 fn infer_direct_target(lines: &[&str]) -> String {
@@ -1436,5 +1500,37 @@ dns:
         let (injected2, c_on2) = sync_tun_in_clash_yaml(&injected, true, "Meta");
         assert!(!c_on2);
         assert_eq!(injected2, injected);
+    }
+
+    #[test]
+    fn merge_before_explicit_filter_does_not_emit_duplicate_filter_key() {
+        let yaml = "\
+All: &All
+  type: url-test
+  filter: \"(?i)(all)\"
+  use:
+    - \"1.主要地址\"
+proxy-groups:
+  - name: ALL·日本地区
+    <<: *All
+    filter: \"(?i)(jp|日本)\"
+rule-providers: {}
+rules:
+  - MATCH,ALL·日本地区
+";
+        let out = normalize_clash_config(yaml);
+        assert_eq!(out.wrapped_groups, vec!["ALL·日本地区"]);
+        assert!(out.dynamic_rules_injected);
+        // 外层 select 组不得出现重复 filter:，应仅保留显式 filter
+        let outer_end = out
+            .yaml
+            .find("ALL·日本地区·自动 # helm-auto-inner")
+            .unwrap();
+        let outer_part = &out.yaml[..outer_end];
+        assert_eq!(outer_part.matches("filter:").count(), 2); // 1 次在锚点定义，1 次在外层组
+        assert!(outer_part.contains("filter: \"(?i)(jp|日本)\""));
+        // rule-providers: {} 应原地展开为块映射而非重复生成第二个 rule-providers:
+        assert_eq!(out.yaml.matches("rule-providers:").count(), 1);
+        assert!(!out.yaml.contains("rule-providers: {}"));
     }
 }

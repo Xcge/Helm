@@ -18,6 +18,10 @@ pub const FWMARK_MASK_DEC: &str = "16777216";
 pub const FWMARK_PAIR_DEC: &str = "16777216/16777216";
 pub const FWMARK_HEX: &str = "0x1000000/0x1000000";
 
+/// TUN/MIXED 部分共享直连旁路使用的 fwmark（`0x2000000/0x2000000`，独立于 TPROXY mark）。
+pub const TUN_BYPASS_FWMARK_PAIR_DEC: &str = "33554432/33554432";
+pub const TUN_BYPASS_FWMARK_HEX: &str = "0x2000000/0x2000000";
+
 /// Helm 策略路由表编号与规则优先级（`pref 2024` / `table 2024`）。
 pub const ROUTE_TABLE_ID: u32 = 2024;
 
@@ -33,10 +37,10 @@ pub const MANAGED_CHAINS: &[&str] = &[
     "LOCAL_IP_V4",
     "LOCAL_IP_V6",
     "HELM_GATE_ON",
-    "NET_BYPASS",
     "HELM_BLOCK",
     "AP_DNS_BYPASS",
     "AP_DNS6_BYPASS",
+    "HELM_TUN_BYPASS",
     "IPV6_DISABLE",
     "IPV6_DISABLE_FWD",
     "HELM_REDIR_UDP_REJECT",
@@ -167,7 +171,7 @@ pub struct RulePlan {
 
 /// 判断是否应挂载 `CLASH_DNS_*` 全局 DNS 劫持链。
 pub fn should_enable_dns_forward(cfg: &HelmdConfig) -> bool {
-    cfg.core.bin_name == "clash" || (cfg.core.bin_name == "mihomo" && cfg.core.mihomo_dns_forward)
+    cfg.core.mihomo_dns_forward
 }
 
 /// 计算 IPv6 `CLASH_DNS_EXTERNAL` TPROXY 目标端口：
@@ -198,20 +202,13 @@ pub fn build_rule_plan(
         needs_tun_bypass_rules: false,
     };
 
-    let tun_active = cfg.proxy.mode == ProxyMode::Core
-        || method == EffectiveMethod::Mixed
-        || ctx.tun_device_present;
+    let tun_mode_active = cfg.proxy.mode == ProxyMode::Core || method == EffectiveMethod::Mixed;
 
-    if tun_active {
-        if !cfg.hotspot.any_share_proxy_enabled()
-            && (cfg.proxy.mode == ProxyMode::Core || method == EffectiveMethod::Mixed)
-        {
-            plan.needs_tun_bypass_rules = true;
-        } else if cfg.proxy.mode == ProxyMode::Core
-            || method == EffectiveMethod::Mixed
-            || ctx.tun_device_present
-        {
+    if tun_mode_active {
+        if cfg.hotspot.any_share_proxy_enabled() {
             plan.needs_tun_forward_rules = true;
+        } else {
+            plan.needs_tun_bypass_rules = true;
         }
     }
 
@@ -243,8 +240,13 @@ pub fn build_rule_plan(
         f6.push_rule(format!("-I FORWARD -i {dev} -j ACCEPT"));
     }
 
-    // 共享直连 DNS 旁路（未开启代理的 Wi-Fi 热点 / USB / 蓝牙网口组）
+    // 共享直连旁路（未开启代理的 Wi-Fi 热点 / USB / 蓝牙网口组）
     let bypassed_share_ifaces = cfg.hotspot.bypassed_share_ifaces();
+    // Core(TUN) / MIXED 部分共享开启、部分关闭时，在 mangle/PREROUTING 对未代理共享口打旁路 mark，
+    // 配合 ip rule pref 5025 (fwmark 0x2000000/0x2000000 goto 6000) 精准绕过 TUN，与 AP_DNS_BYPASS 对齐
+    if plan.needs_tun_forward_rules && !bypassed_share_ifaces.is_empty() {
+        append_tun_share_bypass(&bypassed_share_ifaces, &mut plan.v4);
+    }
     if !bypassed_share_ifaces.is_empty() && should_enable_dns_forward(cfg) {
         append_ap_dns_bypass(cfg, &bypassed_share_ifaces, &mut plan);
     }
@@ -257,7 +259,7 @@ pub fn build_rule_plan(
 
     // IPv6 禁用保护链（ipv6 = false，或纯 REDIRECT 模式防 Fake-IPv6 黑洞）
     if !cfg.routing.ipv6 || is_pure_redirect {
-        append_ipv6_disable_filter(cfg, ctx, &mut plan.v6);
+        append_ipv6_disable_filter(cfg, ctx, &mut plan.v6, &mut plan.v6_gates);
     }
 
     // 纯 REDIRECT 模式下拒绝发往 Fake-IPv4 的非 53 UDP（如 QUIC/HTTP3），促使客户端快速回落 TCP
@@ -304,10 +306,11 @@ fn build_tproxy_v4(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut R
             }
         }
 
-        // BOX_EXTERNAL：首条门控 -> DNS 放行给 NAT -> transparent socket -> 内网/本机绕过 -> TPROXY
+        // BOX_EXTERNAL：首条门控 -> 仅在开启 DNS 劫持时放行 UDP/53 给 NAT（TCP/53 走代理防泄露） -> transparent socket -> 内网/本机绕过 -> TPROXY
         m.push_rule("-A BOX_EXTERNAL -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
-        m.push_rule("-A BOX_EXTERNAL -p udp --dport 53 -j RETURN");
-        m.push_rule("-A BOX_EXTERNAL -p tcp --dport 53 -j RETURN");
+        if need_dns {
+            m.push_rule("-A BOX_EXTERNAL -p udp --dport 53 -j RETURN");
+        }
         m.push_rule(format!(
             "-A BOX_EXTERNAL -p tcp -m socket --transparent -j MARK --set-xmark {FWMARK_PAIR_DEC}"
         ));
@@ -356,8 +359,9 @@ fn build_tproxy_v4(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut R
         m.push_rule(format!(
             "-A BOX_LOCAL -m mark --mark {FWMARK_PAIR_DEC} -j ACCEPT"
         ));
-        m.push_rule("-A BOX_LOCAL -p udp --dport 53 -j RETURN");
-        m.push_rule("-A BOX_LOCAL -p tcp --dport 53 -j RETURN");
+        if need_dns {
+            m.push_rule("-A BOX_LOCAL -p udp --dport 53 -j RETURN");
+        }
 
         for ignore in &cfg.routing.ignore_out_list {
             m.push_rule(format!("-A BOX_LOCAL -o {ignore} -j RETURN"));
@@ -527,6 +531,9 @@ fn build_tproxy_v6(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut R
         m.push_rule(format!(
             "-A BOX_LOCAL -m mark --mark {FWMARK_PAIR_DEC} -j ACCEPT"
         ));
+        if need_dns {
+            m.push_rule("-A BOX_LOCAL -p udp --dport 53 -j RETURN");
+        }
         for ignore in &cfg.routing.ignore_out_list {
             m.push_rule(format!("-A BOX_LOCAL -o {ignore} -j RETURN"));
         }
@@ -557,13 +564,15 @@ fn build_tproxy_v6(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut R
 
         if need_dns {
             m.push_rule("-A CLASH_DNS_EXTERNAL -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
-            for iface in cfg.hotspot.bypassed_share_ifaces() {
-                m.push_rule(format!("-A CLASH_DNS_EXTERNAL -i {iface} -j RETURN"));
-            }
+            let dns_port = ipv6_dns_tproxy_port(cfg);
             m.push_rule(format!(
-                "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
-                ipv6_dns_tproxy_port(cfg)
+                "-A CLASH_DNS_EXTERNAL -i lo -p udp --dport 53 -j TPROXY --on-port {dns_port} --tproxy-mark {FWMARK_PAIR_DEC}"
             ));
+            for iface in &proxied_share_ifaces {
+                m.push_rule(format!(
+                    "-A CLASH_DNS_EXTERNAL -i {iface} -p udp --dport 53 -j TPROXY --on-port {dns_port} --tproxy-mark {FWMARK_PAIR_DEC}"
+                ));
+            }
 
             m.push_rule("-A CLASH_DNS_LOCAL -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
             if let Some((uid, gid)) = ctx.core_uid_gid {
@@ -586,10 +595,11 @@ fn build_tproxy_v6(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut R
             m.push_rule("-I PREROUTING -j CLASH_DNS_EXTERNAL");
         }
         m.push_rule("-I PREROUTING -p tcp -m socket -j DIVERT");
-        m.push_rule("-I OUTPUT -j BOX_LOCAL");
+        // OUTPUT 挂载顺序：先插入 CLASH_DNS_LOCAL 再插入 BOX_LOCAL，确保内核按 BOX_LOCAL -> CLASH_DNS_LOCAL 顺序执行
         if need_dns {
             m.push_rule("-I OUTPUT -j CLASH_DNS_LOCAL");
         }
+        m.push_rule("-I OUTPUT -j BOX_LOCAL");
 
         plan.v6_gates
             .push(GateTarget::new(TableKind::Mangle, "BOX_EXTERNAL"));
@@ -656,8 +666,9 @@ fn build_redirect_v4(cfg: &HelmdConfig, ctx: &FirewallRuntimeContext, plan: &mut
                 "-A BOX_LOCAL -m owner --uid-owner {uid} --gid-owner {gid} -j RETURN"
             ));
         }
-        n.push_rule("-A BOX_LOCAL -p udp --dport 53 -j RETURN");
-        n.push_rule("-A BOX_LOCAL -p tcp --dport 53 -j RETURN");
+        if need_dns {
+            n.push_rule("-A BOX_LOCAL -p udp --dport 53 -j RETURN");
+        }
         for ignore in &cfg.routing.ignore_out_list {
             n.push_rule(format!("-A BOX_LOCAL -o {ignore} -j RETURN"));
         }
@@ -778,13 +789,16 @@ fn append_nat_dns_chains(
     n.declare_chain("HELM_GATE_ON");
 
     n.push_rule("-A CLASH_DNS_EXTERNAL -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
-    for iface in cfg.hotspot.bypassed_share_ifaces() {
-        n.push_rule(format!("-A CLASH_DNS_EXTERNAL -i {iface} -j RETURN"));
-    }
     n.push_rule(format!(
-        "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports {}",
+        "-A CLASH_DNS_EXTERNAL -i lo -p udp --dport 53 -j REDIRECT --to-ports {}",
         cfg.ports.clash_dns_port
     ));
+    for iface in cfg.hotspot.proxied_share_ifaces() {
+        n.push_rule(format!(
+            "-A CLASH_DNS_EXTERNAL -i {iface} -p udp --dport 53 -j REDIRECT --to-ports {}",
+            cfg.ports.clash_dns_port
+        ));
+    }
     n.push_rule("-I PREROUTING -j CLASH_DNS_EXTERNAL");
 
     n.push_rule("-A CLASH_DNS_LOCAL -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
@@ -818,6 +832,17 @@ fn append_input_filter(batch: &mut RestoreBatch, gates: &mut Vec<GateTarget>, fa
     f.push_rule("-I INPUT -j BOX_INPUT_FILTER");
 
     gates.push(GateTarget::new(TableKind::Filter, "BOX_INPUT_FILTER"));
+}
+
+fn append_tun_share_bypass(bypassed_ifaces: &[String], batch_v4: &mut RestoreBatch) {
+    let m = batch_v4.table_mut(TableKind::Mangle);
+    m.declare_chain("HELM_TUN_BYPASS");
+    for iface in bypassed_ifaces {
+        m.push_rule(format!(
+            "-A HELM_TUN_BYPASS -i {iface} -j MARK --set-xmark {TUN_BYPASS_FWMARK_PAIR_DEC}"
+        ));
+    }
+    m.push_rule("-I PREROUTING -j HELM_TUN_BYPASS");
 }
 
 fn append_ap_dns_bypass(cfg: &HelmdConfig, bypassed_ifaces: &[String], plan: &mut RulePlan) {
@@ -856,10 +881,13 @@ fn append_ipv6_disable_filter(
     cfg: &HelmdConfig,
     ctx: &FirewallRuntimeContext,
     batch_v6: &mut RestoreBatch,
+    v6_gates: &mut Vec<GateTarget>,
 ) {
     let fake6 = cfg.routing.fake_ip_range6;
     let f6 = batch_v6.table_mut(TableKind::Filter);
+    f6.declare_chain("HELM_GATE_ON");
     f6.declare_chain("IPV6_DISABLE");
+    f6.push_rule("-A IPV6_DISABLE -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
     f6.push_rule("-A IPV6_DISABLE -o lo -j RETURN");
     if let Some((uid, gid)) = ctx.core_uid_gid {
         f6.push_rule(format!(
@@ -878,10 +906,14 @@ fn append_ipv6_disable_filter(
     f6.push_rule("-I OUTPUT 1 -j IPV6_DISABLE");
 
     f6.declare_chain("IPV6_DISABLE_FWD");
+    f6.push_rule("-A IPV6_DISABLE_FWD -m comment --comment HELM_GATE_ON -j HELM_GATE_ON");
     f6.push_rule("-A IPV6_DISABLE_FWD -j REJECT --reject-with icmp6-port-unreachable");
     for iface in cfg.hotspot.all_share_ifaces() {
         f6.push_rule(format!("-I FORWARD 1 -i {iface} -j IPV6_DISABLE_FWD"));
     }
+
+    v6_gates.push(GateTarget::new(TableKind::Filter, "IPV6_DISABLE"));
+    v6_gates.push(GateTarget::new(TableKind::Filter, "IPV6_DISABLE_FWD"));
 }
 
 fn append_redirect_fake_udp_reject(
@@ -998,24 +1030,28 @@ pub fn render_gate_switch_commands(targets: &[GateTarget], desired: GateState) -
         .collect()
 }
 
-/// 生成 `NET_BYPASS` 临时旁路批处理（针对当前存在的目标链在顶部插入 `NET_BYPASS`）。
+/// 生成 `NET_BYPASS` 临时旁路批处理（针对当前存在的目标链在第 2 位插入 `RETURN` 语义旁路规则，
+/// 既放行目标链剩余规则又不跳过内置链上的 OEM 后续链）。
 pub fn render_net_bypass_batch(existing_targets: &[GateTarget]) -> Option<String> {
     let mut batch = RestoreBatch::default();
     for g in existing_targets {
         if !matches!(
             g.chain.as_str(),
-            "BOX_LOCAL" | "BOX_EXTERNAL" | "CLASH_DNS_LOCAL" | "CLASH_DNS_EXTERNAL"
+            "BOX_LOCAL"
+                | "BOX_EXTERNAL"
+                | "CLASH_DNS_LOCAL"
+                | "CLASH_DNS_EXTERNAL"
+                | "IPV6_DISABLE"
+                | "IPV6_DISABLE_FWD"
         ) {
             continue;
         }
         let tbl = batch.table_mut(g.table);
-        tbl.declare_chain("NET_BYPASS");
-        let accept_rule = "-A NET_BYPASS -j ACCEPT".to_string();
-        if !tbl.rules.iter().any(|r| r == &accept_rule) {
-            tbl.push_rule(accept_rule);
-        }
         // 插入第 2 位（位于第 1 条 HELM_GATE_ON/OFF 门控之后），避免挤走门控位导致 arm/disarm 报 GateNotReady
-        tbl.push_rule(format!("-I {} 2 -j NET_BYPASS", g.chain));
+        tbl.push_rule(format!(
+            "-I {} 2 -m comment --comment NET_BYPASS -j RETURN",
+            g.chain
+        ));
     }
     (!batch.is_empty()).then(|| batch.render())
 }
@@ -1178,7 +1214,7 @@ mod tests {
             "HELM_REDIR_UDP_REJECT_FWD 不得包含 -m owner"
         );
         assert!(v4.contains("-A BOX_LOCAL -p udp --dport 53 -j RETURN"));
-        assert!(v4.contains("-A BOX_LOCAL -p tcp --dport 53 -j RETURN"));
+        assert!(!v4.contains("-p tcp --dport 53 -j RETURN"));
 
         // MIXED 模式由 TUN 承接 UDP/IPv6，不应挂载 HELM_REDIR_UDP_REJECT 或强制禁用 IPv6
         let mixed = build_rule_plan(&cfg, EffectiveMethod::Mixed, &sample_ctx());
@@ -1278,17 +1314,18 @@ mod tests {
         let v4 = plan.v4.render();
         let v6 = plan.v6.render();
 
-        // USB 网口进入 TPROXY，且不应出现在直连旁路链
+        // USB 网口进入 TPROXY 与 CLASH_DNS_EXTERNAL 白名单，且不应出现在直连旁路链
         assert!(v4.contains("-A BOX_EXTERNAL -p tcp -i rndis+ -j TPROXY"));
         assert!(v4.contains("-A BOX_EXTERNAL -p tcp -i usb+ -j TPROXY"));
-        assert!(!v4.contains("-A CLASH_DNS_EXTERNAL -i rndis+ -j RETURN"));
+        assert!(v4.contains("-A CLASH_DNS_EXTERNAL -i lo -p udp --dport 53 -j REDIRECT"));
+        assert!(v4.contains("-A CLASH_DNS_EXTERNAL -i rndis+ -p udp --dport 53 -j REDIRECT"));
         assert!(!v4.contains("-A AP_DNS_BYPASS -i rndis+ "));
 
-        // Wi-Fi 热点与蓝牙网口不进入 TPROXY，进入 DNS 直连旁路
+        // Wi-Fi 热点与蓝牙网口不进入 TPROXY 与 CLASH_DNS_EXTERNAL，进入 DNS 直连旁路
         assert!(!v4.contains("-A BOX_EXTERNAL -p tcp -i wlan+ -j TPROXY"));
         assert!(!v4.contains("-A BOX_EXTERNAL -p tcp -i bt-pan+ -j TPROXY"));
-        assert!(v4.contains("-A CLASH_DNS_EXTERNAL -i wlan+ -j RETURN"));
-        assert!(v4.contains("-A CLASH_DNS_EXTERNAL -i bt-pan+ -j RETURN"));
+        assert!(!v4.contains("-A CLASH_DNS_EXTERNAL -i wlan+ -p udp --dport 53"));
+        assert!(!v4.contains("-A CLASH_DNS_EXTERNAL -i bt-pan+ -p udp --dport 53"));
         assert!(v4.contains("-A AP_DNS_BYPASS -i wlan+ "));
         assert!(v4.contains("-A AP_DNS_BYPASS -i bt-pan+ "));
         assert!(v6.contains("-A AP_DNS6_BYPASS -i bt-pan+ "));
@@ -1303,8 +1340,8 @@ mod tests {
         assert!(bt_v4.contains("-A BOX_EXTERNAL -p udp -i bnep+ -j TPROXY"));
         assert!(bt_v6.contains("-A BOX_EXTERNAL -p tcp -i bt-pan+ -j TPROXY"));
         assert!(!bt_v4.contains("-A BOX_EXTERNAL -p tcp -i rndis+ -j TPROXY"));
-        assert!(bt_v4.contains("-A CLASH_DNS_EXTERNAL -i rndis+ -j RETURN"));
-        assert!(!bt_v4.contains("-A CLASH_DNS_EXTERNAL -i bt-pan+ -j RETURN"));
+        assert!(!bt_v4.contains("-A CLASH_DNS_EXTERNAL -i rndis+ -p udp --dport 53"));
+        assert!(bt_v4.contains("-A CLASH_DNS_EXTERNAL -i bt-pan+ -p udp --dport 53 -j REDIRECT"));
 
         // 场景 3：三开关全关且处于 Core/TUN 模式 -> 启用 TUN 旁路而非转发
         cfg.hotspot.enable_ap_proxy = false;
@@ -1324,7 +1361,7 @@ mod tests {
             .v6
             .render();
         assert!(mihomo_v6.contains(&format!(
-            "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+            "-A CLASH_DNS_EXTERNAL -i lo -p udp --dport 53 -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
             mihomo_cfg.ports.tproxy_port
         )));
 
@@ -1334,8 +1371,162 @@ mod tests {
             .v6
             .render();
         assert!(meow_v6.contains(&format!(
-            "-A CLASH_DNS_EXTERNAL -p udp --dport 53 -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
+            "-A CLASH_DNS_EXTERNAL -i lo -p udp --dport 53 -j TPROXY --on-port {} --tproxy-mark {FWMARK_PAIR_DEC}",
             meow_cfg.ports.clash_dns_port
         )));
+    }
+
+    #[test]
+    fn ipv6_mangle_output_runs_box_local_before_clash_dns_local_and_returns_udp53() {
+        let mut cfg = HelmdConfig::default();
+        cfg.proxy.mode = ProxyMode::Whitelist;
+        cfg.routing.ipv6 = true;
+        let plan = build_rule_plan(&cfg, EffectiveMethod::Tproxy, &sample_ctx());
+        let v6 = plan.v6.render();
+
+        // 因 -I 为头插法，脚本中 CLASH_DNS_LOCAL 必须先于 BOX_LOCAL 插入，内核才会先执行 BOX_LOCAL 再执行 CLASH_DNS_LOCAL
+        let dns_insert = v6
+            .find("-I OUTPUT -j CLASH_DNS_LOCAL")
+            .expect("IPv6 OUTPUT 应挂载 CLASH_DNS_LOCAL");
+        let box_insert = v6
+            .find("-I OUTPUT -j BOX_LOCAL")
+            .expect("IPv6 OUTPUT 应挂载 BOX_LOCAL");
+        assert!(
+            dns_insert < box_insert,
+            "必须先 -I OUTPUT -j CLASH_DNS_LOCAL 再 -I OUTPUT -j BOX_LOCAL，防止 CONNMARK 清零 DNS fwmark"
+        );
+
+        // BOX_LOCAL 中 UDP/53 必须在 CONNMARK --restore-mark & ACCEPT 之后、打标/分流之前 RETURN
+        let accept_pos = v6
+            .find(&format!(
+                "-A BOX_LOCAL -m mark --mark {FWMARK_PAIR_DEC} -j ACCEPT"
+            ))
+            .expect("BOX_LOCAL 应含已打标放行规则");
+        let udp53_return_pos = v6
+            .find("-A BOX_LOCAL -p udp --dport 53 -j RETURN")
+            .expect("IPv6 BOX_LOCAL 必须放行 UDP/53 交由 CLASH_DNS_LOCAL 统一打标");
+        let fake6_local_pos = v6
+            .find("-A BOX_LOCAL -d fdfe:dcba:9876::/64 -m comment --comment HELM_FAKE6")
+            .expect("BOX_LOCAL 应含 HELM_FAKE6 规则");
+        assert!(
+            accept_pos < udp53_return_pos && udp53_return_pos < fake6_local_pos,
+            "UDP/53 RETURN 必须排在 CONNMARK 还原放行之后、出站分流打标之前"
+        );
+        // 白名单模式下 CLASH_DNS_LOCAL 仍保留本机 UDP/53 fwmark 打标
+        assert!(v6.contains(&format!(
+            "-A CLASH_DNS_LOCAL -p udp --dport 53 -j MARK --set-xmark {FWMARK_PAIR_DEC}"
+        )));
+    }
+
+    #[test]
+    fn tproxy_and_redirect_ignore_stray_tun_device_present() {
+        let mut ctx = sample_ctx();
+        ctx.tun_device_present = true;
+
+        for method in [EffectiveMethod::Tproxy, EffectiveMethod::Redirect] {
+            let cfg = HelmdConfig::default();
+            let plan = build_rule_plan(&cfg, method, &ctx);
+            assert!(
+                !plan.needs_tun_forward_rules,
+                "{method:?} 下残留 TUN 网卡不得触发 needs_tun_forward_rules"
+            );
+            assert!(
+                !plan.needs_tun_bypass_rules,
+                "{method:?} 下残留 TUN 网卡不得触发 needs_tun_bypass_rules"
+            );
+            assert!(!plan.v4.render().contains("-I FORWARD -o Meta -j ACCEPT"));
+            assert!(!plan.v6.render().contains("-I FORWARD -o Meta -j ACCEPT"));
+        }
+    }
+
+    #[test]
+    fn tun_and_mixed_partial_share_installs_tun_bypass_chain_aligned_with_ap_dns_bypass() {
+        for (mode, method) in [
+            (ProxyMode::Core, EffectiveMethod::Tproxy),
+            (ProxyMode::Blacklist, EffectiveMethod::Mixed),
+        ] {
+            let mut cfg = HelmdConfig::default();
+            cfg.proxy.mode = mode;
+            cfg.hotspot.enable_ap_proxy = true;
+            cfg.hotspot.enable_usb_proxy = false;
+            cfg.hotspot.enable_bt_proxy = false;
+
+            let plan = build_rule_plan(&cfg, method, &sample_ctx());
+            let v4 = plan.v4.render();
+
+            assert!(plan.needs_tun_forward_rules);
+            assert!(v4.contains(":HELM_TUN_BYPASS - [0:0]"));
+            assert!(v4.contains("-I PREROUTING -j HELM_TUN_BYPASS"));
+            assert!(v4.contains(&format!(
+                "-A HELM_TUN_BYPASS -i rndis+ -j MARK --set-xmark {TUN_BYPASS_FWMARK_PAIR_DEC}"
+            )));
+            assert!(v4.contains(&format!(
+                "-A HELM_TUN_BYPASS -i bt-pan+ -j MARK --set-xmark {TUN_BYPASS_FWMARK_PAIR_DEC}"
+            )));
+            assert!(!v4.contains("-A HELM_TUN_BYPASS -i wlan+ "));
+            assert!(v4.contains("-A AP_DNS_BYPASS -i rndis+ "));
+            assert!(!v4.contains("-A AP_DNS_BYPASS -i wlan+ "));
+
+            // 全开共享时不应挂载 HELM_TUN_BYPASS
+            cfg.hotspot.enable_usb_proxy = true;
+            cfg.hotspot.enable_bt_proxy = true;
+            let all_on = build_rule_plan(&cfg, method, &sample_ctx());
+            assert!(!all_on.v4.render().contains("HELM_TUN_BYPASS"));
+        }
+    }
+
+    #[test]
+    fn ipv4_never_returns_tcp53_and_gates_udp53_on_dns_forward() {
+        let mut cfg = HelmdConfig::default();
+        // 默认 bin_name = "clash"，关闭 mihomo_dns_forward 后不得再被 bin_name 短路
+        cfg.core.bin_name = "clash".to_string();
+        cfg.core.mihomo_dns_forward = false;
+        assert!(!should_enable_dns_forward(&cfg));
+
+        for method in [EffectiveMethod::Tproxy, EffectiveMethod::Redirect] {
+            let plan = build_rule_plan(&cfg, method, &sample_ctx());
+            let v4 = plan.v4.render();
+            assert!(!v4.contains("-p tcp --dport 53 -j RETURN"));
+            assert!(!v4.contains("-p udp --dport 53 -j RETURN"));
+            assert!(!v4.contains("CLASH_DNS_EXTERNAL"));
+            assert!(!v4.contains("CLASH_DNS_LOCAL"));
+        }
+
+        // 开启 mihomo_dns_forward 时仅放行 UDP/53，TCP/53 仍不放行
+        cfg.core.mihomo_dns_forward = true;
+        assert!(should_enable_dns_forward(&cfg));
+        for method in [EffectiveMethod::Tproxy, EffectiveMethod::Redirect] {
+            let plan = build_rule_plan(&cfg, method, &sample_ctx());
+            let v4 = plan.v4.render();
+            assert!(!v4.contains("-p tcp --dport 53 -j RETURN"));
+            assert!(v4.contains("-p udp --dport 53 -j RETURN"));
+        }
+    }
+
+    #[test]
+    fn ipv6_disable_chains_have_gate_on_and_support_net_bypass() {
+        let mut cfg = HelmdConfig::default();
+        cfg.routing.ipv6 = false;
+        let plan = build_rule_plan(&cfg, EffectiveMethod::Tproxy, &sample_ctx());
+        let v6 = plan.v6.render();
+
+        assert!(v6.contains(":HELM_GATE_ON - [0:0]"));
+        assert!(v6.contains("-A IPV6_DISABLE -m comment --comment HELM_GATE_ON -j HELM_GATE_ON"));
+        assert!(
+            v6.contains("-A IPV6_DISABLE_FWD -m comment --comment HELM_GATE_ON -j HELM_GATE_ON")
+        );
+        assert!(plan
+            .v6_gates
+            .contains(&GateTarget::new(TableKind::Filter, "IPV6_DISABLE")));
+        assert!(plan
+            .v6_gates
+            .contains(&GateTarget::new(TableKind::Filter, "IPV6_DISABLE_FWD")));
+
+        let bypass_v6 = render_net_bypass_batch(&plan.v6_gates).expect("v6 应生成 NET_BYPASS");
+        assert!(bypass_v6.contains("*filter\n"));
+        assert!(bypass_v6.contains("-I IPV6_DISABLE 2 -m comment --comment NET_BYPASS -j RETURN"));
+        assert!(
+            bypass_v6.contains("-I IPV6_DISABLE_FWD 2 -m comment --comment NET_BYPASS -j RETURN")
+        );
     }
 }

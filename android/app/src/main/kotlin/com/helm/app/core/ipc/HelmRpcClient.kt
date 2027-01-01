@@ -165,10 +165,13 @@ class HelmRpcClient(
     suspend fun ensureConnected(): ConnectionState.Connected {
         val current = _connectionState.value
         if (current is ConnectionState.Connected && activeConnection?.isOpen == true) {
+            if (isInBackground && backgroundDisconnectJob?.isActive != true) {
+                scheduleBackgroundDisconnect()
+            }
             return current
         }
 
-        return connectMutex.withLock {
+        val connected = connectMutex.withLock {
             val rechecked = _connectionState.value
             if (rechecked is ConnectionState.Connected && activeConnection?.isOpen == true) {
                 return@withLock rechecked
@@ -176,6 +179,10 @@ class HelmRpcClient(
             _connectionState.value = ConnectionState.Connecting
             connectWithFallbackLocked()
         }
+        if (isInBackground) {
+            scheduleBackgroundDisconnect()
+        }
+        return connected
     }
 
     /**
@@ -269,6 +276,10 @@ class HelmRpcClient(
         isInBackground = true
         offlineUpgradeJob?.cancel()
         offlineUpgradeJob = null
+        scheduleBackgroundDisconnect()
+    }
+
+    private fun scheduleBackgroundDisconnect() {
         backgroundDisconnectJob?.cancel()
         backgroundDisconnectJob = scope.launch {
             delay(backgroundDisconnectDelayMs)
@@ -494,7 +505,7 @@ class HelmRpcClient(
             "config.tx_apply",
             HelmJson.encodeToJsonElement(ConfigTxApplyParams.serializer(), params),
             ConfigTxApplyResult.serializer(),
-            timeoutMs = 15_000L,
+            timeoutMs = CONFIG_TX_TIMEOUT_MS,
         )
 
     suspend fun listSnapshots(target: ConfigTarget): List<ConfigSnapshotInfo> =
@@ -512,7 +523,7 @@ class HelmRpcClient(
                 ConfigRollbackParams(target = target, snapshotId = snapshotId),
             ),
             ConfigRollbackResult.serializer(),
-            timeoutMs = 15_000L,
+            timeoutMs = CONFIG_TX_TIMEOUT_MS,
         )
 
     suspend fun auditConfig(): ConfigAuditResult =
@@ -526,7 +537,7 @@ class HelmRpcClient(
             "config.sub_set",
             HelmJson.encodeToJsonElement(ConfigSubSetParams.serializer(), params),
             ConfigTxApplyResult.serializer(),
-            timeoutMs = 15_000L,
+            timeoutMs = CONFIG_TX_TIMEOUT_MS,
         )
 
     suspend fun listAppUids(users: List<Int> = emptyList()): List<AppUidEntry> =
@@ -808,6 +819,8 @@ class HelmRpcClient(
         const val DEFAULT_RPC_TIMEOUT_MS: Long = 8_000L
         const val HANDSHAKE_TIMEOUT_MS: Long = 5_000L
         const val DELAY_TEST_TIMEOUT_MS: Long = 15_000L
+        const val CONFIG_TX_TIMEOUT_MS: Long = 35_000L
+        const val PROVIDER_UPDATE_TIMEOUT_MS: Long = 35_000L
         const val DEFAULT_OFFLINE_UPGRADE_INTERVAL_MS: Long = 3_000L
     }
 }

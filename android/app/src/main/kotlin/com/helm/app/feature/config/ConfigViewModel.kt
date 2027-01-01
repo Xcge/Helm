@@ -28,7 +28,6 @@ import kotlinx.coroutines.launch
 enum class EditorMode {
     NONE,
     FULL_CONFIG,
-    SUBSCRIPTION_BLOCK,
 }
 
 data class ConfigValidationAlert(
@@ -560,6 +559,9 @@ class ConfigViewModel(
                     expectedSha256 = preview.expectedSha256,
                     reason = "导入配置：${preview.fileName}",
                 )
+                if (preview.target == ConfigTarget.HELMD) {
+                    runSuspendCatching { configRepo.renewFirewallIfRunning() }
+                }
             }.onSuccess {
                 _uiState.update {
                     it.copy(
@@ -665,7 +667,7 @@ class ConfigViewModel(
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, selectedTarget = target) }
-            val currentSha = runCatching { configRepo.getConfig(target).sha256 }.getOrNull()
+            val currentSha = runSuspendCatching { configRepo.getConfig(target).sha256 }.getOrNull()
             _uiState.update {
                 it.copy(
                     editorMode = EditorMode.FULL_CONFIG,
@@ -676,33 +678,6 @@ class ConfigViewModel(
                 )
             }
             _messages.trySend("已载入 $fileName，请点击「仅预检」或「保存并生效」")
-        }
-    }
-
-    fun openSubBlockEditor() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, selectedTarget = ConfigTarget.CLASH) }
-            runCatching { configRepo.getSubBlock() }
-                .onSuccess { sub ->
-                    if (!sub.found || sub.block == null) {
-                        _uiState.update { it.copy(isBusy = false) }
-                        _messages.trySend("未在 config.yaml 中找到订阅区块，请使用全文编辑")
-                    } else {
-                        _uiState.update {
-                            it.copy(
-                                editorMode = EditorMode.SUBSCRIPTION_BLOCK,
-                                draftContent = sub.block,
-                                currentSha256 = sub.clashSha256,
-                                draftReason = "更新订阅链接",
-                                isBusy = false,
-                            )
-                        }
-                    }
-                }
-                .onFailure { err ->
-                    _uiState.update { it.copy(isBusy = false) }
-                    _messages.trySend(err.message ?: "提取订阅区块失败")
-                }
         }
     }
 
@@ -728,14 +703,8 @@ class ConfigViewModel(
 
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
-            val result = runCatching {
+            val result = runSuspendCatching {
                 when (st.editorMode) {
-                    EditorMode.SUBSCRIPTION_BLOCK -> configRepo.setSubBlock(
-                        block = st.draftContent,
-                        dryRun = dryRun,
-                        expectedSha256 = st.currentSha256,
-                        reason = st.draftReason.trim().ifEmpty { "更新订阅区块" },
-                    )
                     EditorMode.FULL_CONFIG -> configRepo.applyConfig(
                         target = st.selectedTarget,
                         content = st.draftContent,
@@ -762,6 +731,9 @@ class ConfigViewModel(
                 }
                 _messages.trySend(msg)
                 if (!dryRun) {
+                    if (st.editorMode == EditorMode.FULL_CONFIG && st.selectedTarget == ConfigTarget.HELMD) {
+                        runSuspendCatching { configRepo.renewFirewallIfRunning() }
+                    }
                     refreshSnapshots(st.selectedTarget)
                     if (_uiState.value.subForm.loaded) {
                         loadSubscriptionForm()
@@ -800,7 +772,13 @@ class ConfigViewModel(
         val snap = _uiState.value.pendingRollbackSnapshot ?: return
         _uiState.update { it.copy(pendingRollbackSnapshot = null, isBusy = true) }
         viewModelScope.launch {
-            runCatching { configRepo.rollback(snap.target, snap.snapshotId) }
+            runSuspendCatching {
+                val res = configRepo.rollback(snap.target, snap.snapshotId)
+                if (snap.target == ConfigTarget.HELMD) {
+                    runSuspendCatching { configRepo.renewFirewallIfRunning() }
+                }
+                res
+            }
                 .onSuccess { res ->
                     _uiState.update { it.copy(isBusy = false) }
                     _messages.trySend("已回滚至快照 ${res.restoredSnapshotId}")
@@ -824,7 +802,7 @@ class ConfigViewModel(
         if (_uiState.value.isWhitelistBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isWhitelistBusy = true) }
-            runCatching { configRepo.loadIpcWhitelistStatus() }
+            runSuspendCatching { configRepo.loadIpcWhitelistStatus() }
                 .onSuccess { status ->
                     _uiState.update { it.copy(ipcWhitelist = status, isWhitelistBusy = false) }
                 }
@@ -839,7 +817,7 @@ class ConfigViewModel(
         if (_uiState.value.isWhitelistBusy || _uiState.value.isBusy) return
         viewModelScope.launch {
             _uiState.update { it.copy(isWhitelistBusy = true) }
-            runCatching { configRepo.enrollCurrentAppToIpcWhitelist(bindCert = true) }
+            runSuspendCatching { configRepo.enrollCurrentAppToIpcWhitelist(bindCert = true) }
                 .onSuccess { updated ->
                     _uiState.update { it.copy(ipcWhitelist = updated, isWhitelistBusy = false) }
                     val msg = if (updated.isFullyPinned) {

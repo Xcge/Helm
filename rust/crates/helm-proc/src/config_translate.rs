@@ -177,7 +177,21 @@ pub fn translate_clash_yaml_for_meow(yaml: &str, opts: TranslateOptions) -> Tran
     if let Some(port) = expanded_tproxy_port {
         if !already_has_helm_tproxy {
             let block = build_tproxy_listener_lines(port);
-            if let Some(listeners_end) = find_top_level_section_end(&pass1, "listeners") {
+            if let Some((header_idx, listeners_end)) =
+                find_top_level_section_span(&pass1, "listeners")
+            {
+                if let Some((_, raw_rest)) = parse_top_level_key(&pass1[header_idx]) {
+                    let (val_part, comment_suffix) = split_unquoted_yaml_comment(raw_rest);
+                    let trimmed_val = val_part.trim();
+                    if trimmed_val == "[]" || trimmed_val == "null" || trimmed_val == "~" {
+                        let trailing = comment_suffix.trim_start();
+                        pass1[header_idx] = if trailing.is_empty() {
+                            "listeners:".to_string()
+                        } else {
+                            format!("listeners: {trailing}")
+                        };
+                    }
+                }
                 for (offset, item_line) in block.into_iter().enumerate() {
                     pass1.insert(listeners_end + offset, item_line);
                 }
@@ -243,7 +257,9 @@ fn translate_dns_listen_line(line: &str) -> Option<String> {
                 .and_then(|s| s.strip_suffix('\''))
         })
         .unwrap_or(cleaned);
-    let port_str = unquoted.strip_prefix("0.0.0.0:")?;
+    let port_str = unquoted
+        .strip_prefix("0.0.0.0:")
+        .or_else(|| unquoted.strip_prefix(':'))?;
     let port: u16 = port_str.parse().ok()?;
     if port == 0 {
         return None;
@@ -530,20 +546,265 @@ fn strip_reject_proxies_and_rewrite_refs(
         return out;
     }
 
-    // 按名称长度降序替换，避免前缀互相干扰
+    // 仅在 `proxy-groups:` 与 `rules:` 节内按 YAML 项 / 逗号边界精确替换，避免误伤 URL、域名或其它策略名
     replacements.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    let mut current_section: Option<String> = None;
     for line in &mut out {
         let trimmed = line.trim();
-        if trimmed.starts_with('#') {
+        let is_blank_or_comment = trimmed.is_empty() || trimmed.starts_with('#');
+        let indent = leading_spaces(line);
+        if !is_blank_or_comment && indent == 0 {
+            if let Some((key, _)) = parse_top_level_key(line) {
+                current_section = Some(key.to_string());
+            }
             continue;
         }
-        for (name, builtin) in &replacements {
-            if line.contains(name.as_str()) {
-                *line = line.replace(name.as_str(), builtin);
+        if is_blank_or_comment {
+            continue;
+        }
+        match current_section.as_deref() {
+            Some("proxy-groups") => {
+                if let Some(rewritten) = rewrite_proxy_group_reject_refs(line, &replacements) {
+                    *line = rewritten;
+                }
             }
+            Some("rules") => {
+                if let Some(rewritten) = rewrite_rule_reject_ref(line, &replacements) {
+                    *line = rewritten;
+                }
+            }
+            _ => {}
         }
     }
     out
+}
+
+fn lookup_reject_replacement(
+    name: &str,
+    replacements: &[(String, &'static str)],
+) -> Option<&'static str> {
+    replacements
+        .iter()
+        .find(|(orig, _)| orig == name)
+        .map(|(_, builtin)| *builtin)
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .unwrap_or(s)
+}
+
+/// 在 `proxy-groups:` 节内精确替换被剥离的 reject 代理引用：
+/// 1) 流式 `proxies: [...]` 数组项（含单行 `- {..., proxies: [...]}`）；
+/// 2) 块式列表标量项（`- <name>` / `- "<name>"` / `- '<name>'`），跳过 `- key: val` 映射行。
+fn rewrite_proxy_group_reject_refs(
+    line: &str,
+    replacements: &[(String, &'static str)],
+) -> Option<String> {
+    if let Some(rewritten) = rewrite_inline_proxies_array(line, replacements) {
+        return Some(rewritten);
+    }
+
+    let indent = leading_spaces(line);
+    let after_indent = &line[indent..];
+    let after_dash = after_indent.strip_prefix('-')?;
+    let ws_len = after_dash
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    if ws_len == 0 {
+        return None;
+    }
+    let prefix = &line[..indent + 1 + ws_len];
+    let rest = &after_dash[ws_len..];
+    if rest.starts_with('{') || rest.starts_with('[') {
+        return None;
+    }
+
+    if let Some(first_quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let mut closing_idx = None;
+        for (idx, ch) in rest.char_indices().skip(1) {
+            if ch == first_quote {
+                closing_idx = Some(idx);
+                break;
+            }
+        }
+        let end_q = closing_idx?;
+        let inner = &rest[1..end_q];
+        let suffix = &rest[end_q + 1..];
+        let builtin = lookup_reject_replacement(inner, replacements)?;
+        return Some(format!("{prefix}{builtin}{suffix}"));
+    }
+
+    let (raw_val, comment_suffix) = split_unquoted_yaml_comment(rest);
+    let trimmed_val = raw_val.trim_end();
+    // 跳过 `- name: ...` / `- type: ...` 等映射键值对行
+    if trimmed_val.contains(": ") || trimmed_val.ends_with(':') {
+        return None;
+    }
+    let trailing_ws = &raw_val[trimmed_val.len()..];
+    let builtin = lookup_reject_replacement(trimmed_val, replacements)?;
+    Some(format!("{prefix}{builtin}{trailing_ws}{comment_suffix}"))
+}
+
+fn rewrite_inline_proxies_array(
+    line: &str,
+    replacements: &[(String, &'static str)],
+) -> Option<String> {
+    let bytes = line.as_bytes();
+    let needle = b"proxies:";
+    let mut search_from = 0usize;
+    while let Some(rel) = line[search_from..].find("proxies:") {
+        let key_start = search_from + rel;
+        let boundary_ok =
+            key_start == 0 || matches!(bytes[key_start - 1], b' ' | b'\t' | b'{' | b',');
+        let after_key = key_start + needle.len();
+        if !boundary_ok {
+            search_from = after_key;
+            continue;
+        }
+        let ws_after = line[after_key..]
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        let open_idx = after_key + ws_after;
+        if bytes.get(open_idx) != Some(&b'[') {
+            search_from = after_key;
+            continue;
+        }
+
+        // 查找匹配的 `]`（跳过引号内的字符）
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut close_idx = None;
+        for (off, ch) in line[open_idx + 1..].char_indices() {
+            match ch {
+                '\'' if !in_double => in_single = !in_single,
+                '"' if !in_single => in_double = !in_double,
+                ']' if !in_single && !in_double => {
+                    close_idx = Some(open_idx + 1 + off);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let close_idx = close_idx?;
+        let inner = &line[open_idx + 1..close_idx];
+
+        // 按引号外逗号拆分元素，逐项精确匹配替换
+        let mut changed = false;
+        let mut new_items = Vec::new();
+        let mut elem_start = 0usize;
+        let mut elem_single = false;
+        let mut elem_double = false;
+        let mut push_elem = |seg: &str| {
+            let lead_ws = seg
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            let trail_trim = seg[lead_ws..].trim_end();
+            let trail_ws = &seg[lead_ws + trail_trim.len()..];
+            let unquoted = strip_matching_quotes(trail_trim);
+            if let Some(builtin) = lookup_reject_replacement(unquoted, replacements) {
+                changed = true;
+                new_items.push(format!("{}{builtin}{trail_ws}", &seg[..lead_ws]));
+            } else {
+                new_items.push(seg.to_string());
+            }
+        };
+        for (off, ch) in inner.char_indices() {
+            match ch {
+                '\'' if !elem_double => elem_single = !elem_single,
+                '"' if !elem_single => elem_double = !elem_double,
+                ',' if !elem_single && !elem_double => {
+                    push_elem(&inner[elem_start..off]);
+                    elem_start = off + 1;
+                }
+                _ => {}
+            }
+        }
+        push_elem(&inner[elem_start..]);
+
+        if changed {
+            return Some(format!(
+                "{}{}{}",
+                &line[..open_idx + 1],
+                new_items.join(","),
+                &line[close_idx..]
+            ));
+        }
+        return None;
+    }
+    None
+}
+
+/// 在 `rules:` 节内按逗号边界精确替换规则目标（target）段，避免误改域名/规则类型/前缀匹配的其它策略名。
+fn rewrite_rule_reject_ref(line: &str, replacements: &[(String, &'static str)]) -> Option<String> {
+    let indent = leading_spaces(line);
+    let after_indent = &line[indent..];
+    let after_dash = after_indent.strip_prefix('-')?;
+    let ws_len = after_dash
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    if ws_len == 0 {
+        return None;
+    }
+    let prefix = &line[..indent + 1 + ws_len];
+    let rest = &after_dash[ws_len..];
+
+    let (quote, body, suffix) =
+        if let Some(first_quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let mut closing_idx = None;
+            for (idx, ch) in rest.char_indices().skip(1) {
+                if ch == first_quote {
+                    closing_idx = Some(idx);
+                    break;
+                }
+            }
+            let end_q = closing_idx?;
+            (Some(first_quote), &rest[1..end_q], &rest[end_q + 1..])
+        } else {
+            let (raw_val, comment_suffix) = split_unquoted_yaml_comment(rest);
+            let trimmed_val = raw_val.trim_end();
+            let tail = &rest[trimmed_val.len()..];
+            let _ = comment_suffix;
+            (None, trimmed_val, tail)
+        };
+
+    let mut parts: Vec<String> = body.split(',').map(str::to_string).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    // 跳过规则末尾可选标志（如 no-resolve / src），定位目标策略段
+    let mut target_idx = parts.len() - 1;
+    while target_idx > 1 {
+        let opt = parts[target_idx].trim();
+        if opt.eq_ignore_ascii_case("no-resolve") || opt.eq_ignore_ascii_case("src") {
+            target_idx -= 1;
+        } else {
+            break;
+        }
+    }
+    if target_idx == 0 {
+        return None;
+    }
+    let seg = &parts[target_idx];
+    let lead_ws = seg
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    let core = seg[lead_ws..].trim_end();
+    let trail_ws = &seg[lead_ws + core.len()..];
+    let builtin = lookup_reject_replacement(core, replacements)?;
+    parts[target_idx] = format!("{}{builtin}{trail_ws}", &seg[..lead_ws]);
+    let new_body = parts.join(",");
+    Some(match quote {
+        Some(q) => format!("{prefix}{q}{new_body}{q}{suffix}"),
+        None => format!("{prefix}{new_body}{suffix}"),
+    })
 }
 
 fn detect_reject_proxy_item(item_lines: &[String]) -> Option<(String, &'static str)> {
@@ -593,7 +854,7 @@ fn detect_reject_proxy_item(item_lines: &[String]) -> Option<(String, &'static s
     }
 }
 
-fn find_top_level_section_end(lines: &[String], section_name: &str) -> Option<usize> {
+fn find_top_level_section_span(lines: &[String], section_name: &str) -> Option<(usize, usize)> {
     let header_idx = lines
         .iter()
         .position(|l| parse_top_level_key(l).is_some_and(|(k, _)| k == section_name))?;
@@ -614,7 +875,7 @@ fn find_top_level_section_end(lines: &[String], section_name: &str) -> Option<us
             break;
         }
     }
-    Some(end)
+    Some((header_idx, end))
 }
 
 fn leading_spaces(line: &str) -> usize {
@@ -894,5 +1155,103 @@ dns:
         let loopback = "dns:\n  listen: 127.0.0.1:1053\n";
         let out_loopback = translate_clash_yaml_for_meow(loopback, TranslateOptions::default());
         assert!(out_loopback.yaml.contains("  listen: 127.0.0.1:1053\n"));
+    }
+
+    #[test]
+    fn upgrades_colon_port_dns_listen_to_dual_stack_and_is_idempotent() {
+        let yaml = "\
+dns:
+  enable: true
+  listen: :1053
+";
+        let out = translate_clash_yaml_for_meow(yaml, TranslateOptions::default());
+        assert!(out.yaml.contains("  listen: \"[::]:1053\"\n"));
+        assert_eq!(
+            translate_clash_yaml_for_meow(&out.yaml, TranslateOptions::default()).yaml,
+            out.yaml
+        );
+
+        let quoted = "dns:\n  listen: \":1053\" # keep\n";
+        let out_q = translate_clash_yaml_for_meow(quoted, TranslateOptions::default());
+        assert!(out_q.yaml.contains("  listen: \"[::]:1053\" # keep\n"));
+
+        let single_quoted = "dns:\n  listen: ':1053'\n";
+        let out_sq = translate_clash_yaml_for_meow(single_quoted, TranslateOptions::default());
+        assert!(out_sq.yaml.contains("  listen: \"[::]:1053\"\n"));
+
+        let invalid = "dns:\n  listen: ::1053\n";
+        let out_inv = translate_clash_yaml_for_meow(invalid, TranslateOptions::default());
+        assert!(out_inv.yaml.contains("  listen: ::1053\n"));
+    }
+
+    #[test]
+    fn rewrites_empty_listeners_array_in_place_before_appending_tproxy() {
+        let yaml = "\
+mixed-port: 7890
+tproxy-port: 1536
+listeners: [] # empty
+proxies: []
+";
+        let out = translate_clash_yaml_for_meow(yaml, TranslateOptions::default());
+        assert_eq!(out.expanded_tproxy_port, Some(1536));
+        assert!(!out.yaml.contains("listeners: []"));
+        assert!(out
+            .yaml
+            .contains("listeners: # empty\n  - name: helm-tproxy\n    type: tproxy\n"));
+        let second = translate_clash_yaml_for_meow(&out.yaml, TranslateOptions::default());
+        assert_eq!(second.yaml, out.yaml);
+    }
+
+    #[test]
+    fn strip_reject_proxies_respects_section_and_token_boundaries() {
+        let yaml = "\
+mixed-port: 7890
+dns:
+  nameserver:
+    - https://dns.example/Block
+proxy-providers:
+  sub1:
+    url: https://example.com/Block.yaml
+proxies:
+  - {name: Block, type: reject}
+  - {name: Block-Drop, type: reject-drop}
+proxy-groups:
+  - name: Block
+    type: select
+    proxies:
+      - Block
+      - BlockList
+      - \"Block-Drop\" # drop note
+  - {name: InlineGroup, type: select, proxies: [Block, BlockList, 'Block-Drop']}
+rules:
+  - DOMAIN,Block.example.com,Block
+  - DOMAIN,ads.example.com,BlockList
+  - IP-CIDR,1.2.3.0/24,Block-Drop,no-resolve
+  - MATCH,Block # fallback
+";
+        let out = translate_clash_yaml_for_meow(
+            yaml,
+            TranslateOptions {
+                strip_reject_proxies: true,
+            },
+        );
+        // 非 proxy-groups/rules 节绝不误改
+        assert!(out.yaml.contains("https://dns.example/Block\n"));
+        assert!(out.yaml.contains("url: https://example.com/Block.yaml\n"));
+        // 策略组自身名与前缀匹配的其它名称不被误改
+        assert!(out.yaml.contains("  - name: Block\n"));
+        assert!(out.yaml.contains("      - REJECT\n"));
+        assert!(out.yaml.contains("      - BlockList\n"));
+        assert!(out.yaml.contains("      - REJECT-DROP # drop note\n"));
+        assert!(out
+            .yaml
+            .contains("proxies: [REJECT, BlockList, REJECT-DROP]"));
+        // 规则仅按逗号边界精确替换 target 段，不改域名与前缀匹配目标
+        assert!(out.yaml.contains("- DOMAIN,Block.example.com,REJECT\n"));
+        assert!(out.yaml.contains("- DOMAIN,ads.example.com,BlockList\n"));
+        assert!(out
+            .yaml
+            .contains("- IP-CIDR,1.2.3.0/24,REJECT-DROP,no-resolve\n"));
+        assert!(out.yaml.contains("- MATCH,REJECT # fallback\n"));
     }
 }

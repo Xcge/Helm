@@ -98,11 +98,16 @@ object HelmdTomlPatcher {
         val renderedLine = "$key = $valueLiteral"
 
         if (existingSpan != null) {
-            // 替换整段（支持原值为多行数组，避免残留尾行）
+            val trailingComment = if (existingSpan.first == existingSpan.second) {
+                extractTrailingComment(lines[existingSpan.first])
+            } else {
+                ""
+            }
+            // 替换整段（支持原值为多行数组，避免残留尾行），单行替换保留原有行尾注释
             for (idx in existingSpan.second downTo existingSpan.first + 1) {
                 lines.removeAt(idx)
             }
-            lines[existingSpan.first] = renderedLine
+            lines[existingSpan.first] = "$renderedLine$trailingComment"
         } else {
             val sectionBounds = findSectionBounds(lines, section)
             if (sectionBounds != null) {
@@ -208,14 +213,61 @@ object HelmdTomlPatcher {
                     if (quote == '"' && ch == '\\' && i + 1 < inner.length) {
                         val next = inner[i + 1]
                         when (next) {
-                            '"' -> sb.append('"')
-                            '\\' -> sb.append('\\')
-                            'n' -> sb.append('\n')
-                            'r' -> sb.append('\r')
-                            't' -> sb.append('\t')
-                            else -> sb.append(next)
+                            '"' -> {
+                                sb.append('"')
+                                i += 2
+                            }
+                            '\\' -> {
+                                sb.append('\\')
+                                i += 2
+                            }
+                            'n' -> {
+                                sb.append('\n')
+                                i += 2
+                            }
+                            'r' -> {
+                                sb.append('\r')
+                                i += 2
+                            }
+                            't' -> {
+                                sb.append('\t')
+                                i += 2
+                            }
+                            'b' -> {
+                                sb.append('\b')
+                                i += 2
+                            }
+                            'f' -> {
+                                sb.append('\u000C')
+                                i += 2
+                            }
+                            'u' -> {
+                                val hex = inner.substring(i + 2, (i + 6).coerceAtMost(inner.length))
+                                val cp = if (hex.length == 4) hex.toIntOrNull(16) else null
+                                if (cp != null) {
+                                    sb.append(cp.toChar())
+                                    i += 6
+                                } else {
+                                    sb.append('u')
+                                    i += 2
+                                }
+                            }
+                            'U' -> {
+                                val hex = inner.substring(i + 2, (i + 10).coerceAtMost(inner.length))
+                                val cp = if (hex.length == 8) hex.toIntOrNull(16) else null
+                                if (cp != null && Character.isValidCodePoint(cp)) {
+                                    sb.appendCodePoint(cp)
+                                    i += 10
+                                } else {
+                                    sb.append('U')
+                                    i += 2
+                                }
+                            }
+                            else -> {
+                                sb.append(next)
+                                i += 2
+                            }
                         }
-                        i += 2
                     } else if (ch == quote) {
                         i += 1
                         break
@@ -230,6 +282,13 @@ object HelmdTomlPatcher {
             }
         }
         return items
+    }
+
+    private fun extractTrailingComment(line: String): String {
+        val prefix = stripInlineComment(line)
+        if (prefix.length >= line.length) return ""
+        val trimmedPrefixEnd = prefix.trimEnd().length
+        return line.substring(trimmedPrefixEnd)
     }
 
     private fun stripInlineComment(raw: String): String {

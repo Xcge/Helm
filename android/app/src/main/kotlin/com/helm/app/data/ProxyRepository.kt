@@ -6,6 +6,7 @@ import com.helm.app.core.ipc.MihomoDelayHistory
 import com.helm.app.core.ipc.MihomoGateway
 import com.helm.app.core.ipc.MihomoProxyItem
 import com.helm.app.core.ipc.MihomoProxyProvider
+import com.helm.app.core.ipc.runSuspendCatching
 import java.time.OffsetDateTime
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,7 +48,7 @@ class InMemoryNodeDelayStore(
     }
 }
 
-/** Android 端轻量 SharedPreferences 节点延迟持久存储（切 Tab / 重启保留，同时记录时间戳兼容旧版纯 Int 键）。 */
+/** Android 端轻量 SharedPreferences 节点延迟与测速时间戳持久存储（切 Tab / 重启保留）。 */
 class SharedPrefsNodeDelayStore(
     context: Context,
 ) : NodeDelayStore {
@@ -281,8 +282,8 @@ class ProxyRepository(
     suspend fun fetchSnapshot(): ProxySnapshot {
         val proxiesResp = gateway.getProxies()
         absorbNewerHistoryDelays(proxiesResp.proxies)
-        val clashMode = runCatching { gateway.getConfigs().mode.lowercase() }.getOrDefault("rule")
-        val providers = runCatching {
+        val clashMode = runSuspendCatching { gateway.getConfigs().mode.lowercase() }.getOrDefault("rule")
+        val providers = runSuspendCatching {
             gateway.getProxyProviders().providers.values
                 .filter {
                     it.vehicleType.equals("HTTP", ignoreCase = true) ||
@@ -309,12 +310,12 @@ class ProxyRepository(
     ) {
         gateway.selectProxy(groupName, nodeName)
         if (closeOldConnections) {
-            runCatching { gateway.closeAllConnections() }
+            runSuspendCatching { gateway.closeAllConnections() }
         }
     }
 
     suspend fun testSingleNode(nodeName: String): Int {
-        val raw = runCatching { gateway.testProxyDelay(nodeName) }.getOrDefault(-1)
+        val raw = runSuspendCatching { gateway.testProxyDelay(nodeName) }.getOrDefault(-1)
         val normalized = if (raw > 0) raw else -1
         recordSingleDelay(nodeName, normalized)
         return normalized
@@ -327,15 +328,55 @@ class ProxyRepository(
         gateway.setMode(mode)
     }
 
-    suspend fun updateAllProviders(): Int {
+    data class ProviderUpdateSummary(
+        val total: Int,
+        val succeeded: Int,
+        val activeFailedNames: List<String> = emptyList(),
+        val skippedEmptyNames: List<String> = emptyList(),
+    )
+
+    suspend fun updateAllProviders(): ProviderUpdateSummary {
         val providers = gateway.getProxyProviders().providers.values
             .filter { it.vehicleType.equals("HTTP", ignoreCase = true) }
-        var updated = 0
-        for (provider in providers) {
-            gateway.updateProxyProvider(provider.name)
-            updated += 1
+            .sortedBy { it.name }
+        if (providers.isEmpty()) {
+            return ProviderUpdateSummary(total = 0, succeeded = 0)
         }
-        return updated
+        var succeeded = 0
+        val activeFailed = mutableListOf<String>()
+        val skippedEmpty = mutableListOf<String>()
+        var firstError: Throwable? = null
+
+        for (provider in providers) {
+            val res = runSuspendCatching { gateway.updateProxyProvider(provider.name) }
+            if (res.isSuccess) {
+                succeeded += 1
+            } else {
+                val err = res.exceptionOrNull()
+                if (firstError == null) firstError = err
+                // 从未拉取成功且当前无节点的占位订阅（如未填写的「2.备用地址 / 3.额外地址」）不阻断有效订阅刷新
+                if (provider.proxies.isEmpty() && isUnsetProviderTimestamp(provider.updatedAt)) {
+                    skippedEmpty += provider.name
+                } else {
+                    activeFailed += provider.name
+                }
+            }
+        }
+
+        if (succeeded == 0 && firstError != null) {
+            throw firstError
+        }
+        return ProviderUpdateSummary(
+            total = providers.size,
+            succeeded = succeeded,
+            activeFailedNames = activeFailed,
+            skippedEmptyNames = skippedEmpty,
+        )
+    }
+
+    private fun isUnsetProviderTimestamp(raw: String?): Boolean {
+        val t = raw?.trim().orEmpty()
+        return t.isEmpty() || t.startsWith("0001-") || t.startsWith("1970-")
     }
 
     suspend fun fetchConnections(): MihomoConnectionsResponse = gateway.getConnections()

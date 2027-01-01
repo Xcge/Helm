@@ -4,7 +4,7 @@ allow ksu proc_net file { read write open getattr }
 allow su proc_net file { read write open getattr }
 
 # 2. 为 /dev/.helm/helmd.sock 定义专属 mlstrustedobject 类型，突破 Android 17 MLS 沙盒隔离，
-#    仅放行 helmd.sock（core.sock 仍由 device:sock_file + DAC 0660 双重隔离；
+#    仅放行 helmd.sock（core.sock 仍由 device:sock_file + DAC 0600 双重隔离；
 #    helmd.sock 入口由内核 SO_PEERCRED + APK v2/v3 证书 SHA-256 严格鉴权）
 type helmd_socket file_type
 attradd helmd_socket mlstrustedobject

@@ -92,7 +92,7 @@ class MihomoGateway(
         requestOrThrow(
             method = "PUT",
             path = "/providers/proxies/$encoded",
-            rpcTimeoutMs = HelmRpcClient.DELAY_TEST_TIMEOUT_MS,
+            rpcTimeoutMs = HelmRpcClient.PROVIDER_UPDATE_TIMEOUT_MS,
         )
     }
 

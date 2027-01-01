@@ -106,16 +106,14 @@ class AppFilterRepository(
                 val userPkgKey = "${entry.userId}:${entry.packageName}"
                 val isBlocked = userPkgKey in blockLines || entry.packageName in blockLines
                 val displayLabel = meta?.label ?: entry.packageName
-                // 三级可信判定（根治 MIUIOP(10022) 截断导致第三方应用误判为系统应用并被隐藏的 Bug）：
+                // 三级可信判定（避免 MIUIOP 截断导致第三方应用误判为系统应用并被隐藏）：
                 // 1) appId < 10_000 必然为系统应用；
                 // 2) PackageManager 返回了元数据 -> 以 FLAG_SYSTEM 为准；
-                // 3) 否则采用 helmd 基于 packages.list seinfo + /data/app 返回的 isSystem；
-                // 4) 兼容旧版 helmd（isSystem == null）-> 默认视为用户应用（false），宁可展示不隐藏。
+                // 3) 否则采用 helmd 基于 packages.list seinfo + /data/app 返回的 isSystem。
                 val resolvedIsSystem = when {
                     entry.appId < 10_000 -> true
                     meta != null -> meta.isSystem
-                    entry.isSystem != null -> entry.isSystem
-                    else -> false
+                    else -> entry.isSystem ?: false
                 }
                 AppFilterItem(
                     packageName = entry.packageName,
