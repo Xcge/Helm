@@ -108,16 +108,7 @@ enum class GroupSelectionMode {
     DIRECT,
 }
 
-/** 供旧总览页兼容读取的策略组视图模型。 */
-data class ProxyGroupUi(
-    val name: String,
-    val type: String,
-    val current: String,
-    val nodes: List<ProxyNodeUi>,
-    val isSelectable: Boolean,
-)
-
-/** 供节点页渲染的可展开策略组卡片模型（v8.1）。 */
+/** 供节点页渲染的可展开策略组卡片模型。 */
 data class ExpandableGroupUi(
     val name: String,
     val type: String,
@@ -147,35 +138,23 @@ data class ProxySnapshot(
     val clashMode: String,
     val primaryGroupName: String,
     val expandableGroups: List<ExpandableGroupUi>,
-    val groups: List<ProxyGroupUi>,
     val providers: List<MihomoProxyProvider>,
 ) {
     /** 提取总览页展示的主出口节点摘要（优先穿透到真实生效子节点及其延迟）。 */
-    val primarySelection: Pair<ProxyGroupUi, ProxyNodeUi?>?
+    val primarySelection: Pair<ExpandableGroupUi, ProxyNodeUi?>?
         get() {
             val activeExpandable = expandableGroups.firstOrNull { it.isPrimaryActive }
                 ?: expandableGroups.firstOrNull()
-            if (activeExpandable != null) {
-                val effectiveNode = activeExpandable.nodes.firstOrNull {
-                    it.name == activeExpandable.effectiveNodeName
-                } ?: ProxyNodeUi(
-                    name = activeExpandable.effectiveNodeName.ifBlank { activeExpandable.name },
-                    protocol = if (activeExpandable.mode == GroupSelectionMode.DIRECT) "Direct" else activeExpandable.type,
-                    delayMs = activeExpandable.effectiveDelayMs,
-                    udp = false,
-                )
-                val compatGroup = ProxyGroupUi(
-                    name = activeExpandable.name,
-                    type = activeExpandable.type,
-                    current = activeExpandable.effectiveNodeName.ifBlank { activeExpandable.name },
-                    nodes = activeExpandable.nodes,
-                    isSelectable = activeExpandable.isSelectable,
-                )
-                return compatGroup to effectiveNode
-            }
-            val group = groups.firstOrNull { it.isSelectable } ?: groups.firstOrNull() ?: return null
-            val node = group.nodes.firstOrNull { it.name == group.current }
-            return group to node
+                ?: return null
+            val effectiveNode = activeExpandable.nodes.firstOrNull {
+                it.name == activeExpandable.effectiveNodeName
+            } ?: ProxyNodeUi(
+                name = activeExpandable.effectiveNodeName.ifBlank { activeExpandable.name },
+                protocol = if (activeExpandable.mode == GroupSelectionMode.DIRECT) "Direct" else activeExpandable.type,
+                delayMs = activeExpandable.effectiveDelayMs,
+                udp = false,
+            )
+            return activeExpandable to effectiveNode
         }
 }
 
@@ -293,12 +272,10 @@ class ProxyRepository(
         }.getOrDefault(emptyList())
 
         val (primaryName, expandable) = buildExpandableGroups(proxiesResp.proxies)
-        val compatGroups = buildOrderedGroups(proxiesResp.proxies)
         return ProxySnapshot(
             clashMode = clashMode,
             primaryGroupName = primaryName,
             expandableGroups = expandable,
-            groups = compatGroups,
             providers = providers,
         )
     }
@@ -591,46 +568,6 @@ class ProxyRepository(
                 depth += 1
             }
             return current
-        }
-
-        internal fun buildOrderedGroups(raw: Map<String, MihomoProxyItem>): List<ProxyGroupUi> {
-            val globalOrder = raw["GLOBAL"]?.all.orEmpty()
-            val candidateNames = linkedSetOf<String>()
-            for (name in globalOrder) {
-                val item = raw[name] ?: continue
-                if (item.isGroup && name !in BUILTIN_SKIP && !name.endsWith(AUTO_INNER_SUFFIX)) {
-                    candidateNames.add(name)
-                }
-            }
-            for ((name, item) in raw.entries.sortedBy { it.key }) {
-                if (item.isGroup && name !in BUILTIN_SKIP && !name.endsWith(AUTO_INNER_SUFFIX)) {
-                    candidateNames.add(name)
-                }
-            }
-
-            return candidateNames.mapNotNull { groupName ->
-                val group = raw[groupName] ?: return@mapNotNull null
-                val nodes = group.all.map { nodeName ->
-                    val detail = raw[nodeName]
-                    val history = detail?.history.orEmpty()
-                    ProxyNodeUi(
-                        name = nodeName,
-                        protocol = detail?.type?.ifBlank { "Direct" } ?: "Proxy",
-                        delayMs = detail?.latestDelayMs,
-                        udp = detail?.udp ?: false,
-                        isGroupRef = detail?.isGroup ?: false,
-                        history = history,
-                        stability = NodeStabilityCalculator.evaluate(history),
-                    )
-                }
-                ProxyGroupUi(
-                    name = groupName,
-                    type = group.type,
-                    current = group.now.orEmpty(),
-                    nodes = nodes,
-                    isSelectable = group.type in SELECTABLE_TYPES,
-                )
-            }
         }
     }
 }

@@ -1,6 +1,6 @@
 id=Helm
 name=Helm
-version=v8.2.0
-versionCode=802000
-author=Xcge (inspired by GitMetaio/Surfing)
-description=Helm v8.2：Rust 静态核心守护（helmd）+ 原生 Compose 控制面板一体化双核透明代理刷机包（mihomo / meow-rs），致谢上游 GitMetaio/Surfing。
+version=v8.3.0
+versionCode=803000
+author=Xcge
+description=双核透明代理模块（mihomo / meow-rs），内置 Rust 守护进程与原生控制面板。

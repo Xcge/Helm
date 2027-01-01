@@ -1,4 +1,4 @@
-//! Helm 重构版网络与防火墙引擎（替代 2,332 行 `box.iptables` 与 `box.block`）。
+//! Helm 网络与防火墙引擎（声明式 RulePlan IR + 原子 iptables-restore 下发）。
 //!
 //! 架构分层：
 //! - [`uid`]：一次性内存解析 `/data/system/packages.list` 与 `block.list`，消除 O(N) `pm` / `awk` fork；

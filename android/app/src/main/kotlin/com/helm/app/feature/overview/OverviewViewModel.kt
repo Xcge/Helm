@@ -188,7 +188,7 @@ class OverviewViewModel(
                     null
                 }
                 val primary = proxySnap?.primarySelection
-                val resolvedNodeName = primary?.second?.name ?: primary?.first?.current
+                val resolvedNodeName = primary?.second?.name ?: primary?.first?.effectiveNodeName?.ifBlank { primary.first.name }
                 val resolvedProtocol = primary?.second?.protocol
                 val cachedDelay = resolvedNodeName?.let { proxyRepo.delayCache.value[it] }
                 val resolvedDelay = cachedDelay ?: primary?.second?.delayMs

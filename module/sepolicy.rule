@@ -1,4 +1,4 @@
-# Helm v8.2 最小权限 SELinux 规则（兼容 KernelSU ksud / Magisk magiskpolicy / APatch apd）
+# Helm 最小权限 SELinux 规则（兼容 KernelSU ksud / Magisk magiskpolicy / APatch apd）
 # 1. 允许守护进程写 netfilter conntrack 超时参数
 allow ksu proc_net file { read write open getattr }
 allow su proc_net file { read write open getattr }

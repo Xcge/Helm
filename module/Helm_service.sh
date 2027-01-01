@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Helm v8.2 极薄开机引导壳：仅负责防重入并拉起单体 Rust 守护 helmd。
+# Helm 极薄开机引导壳：仅负责防重入并拉起单体 Rust 守护 helmd。
 
 if [ "${HELM_SERVICE_SHELL:-}" != "mksh" ]; then
     export HELM_SERVICE_SHELL=mksh

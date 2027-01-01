@@ -687,7 +687,7 @@ impl HelmdConfig {
     }
 }
 
-/// 默认 IPv4 内网与保留网段清单（对齐 `box.config`）。
+/// 默认 IPv4 内网与保留网段清单。
 pub fn default_intranet_v4() -> Vec<Ipv4Net> {
     [
         "0.0.0.0/8",
@@ -707,7 +707,7 @@ pub fn default_intranet_v4() -> Vec<Ipv4Net> {
     .collect()
 }
 
-/// 默认 IPv6 内网与保留网段清单（对齐 `box.config`）。
+/// 默认 IPv6 内网与保留网段清单。
 pub fn default_intranet_v6() -> Vec<Ipv6Net> {
     [
         "::/128",

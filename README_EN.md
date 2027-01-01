@@ -5,7 +5,7 @@
 <p><strong>Ground-Up Rust Rewrite · Dual-Core Hot-Swap · Ultra-Light &amp; Hardened Security</strong></p>
 
 <p>
-  <img src="https://img.shields.io/badge/Helm-v8.2.0-2563EB?style=flat-square" alt="Helm v8.2.0" />
+  <img src="https://img.shields.io/badge/Helm-v8.3.0-2563EB?style=flat-square" alt="Helm v8.3.0" />
   <img src="https://img.shields.io/badge/Core-Rust%20Static%20Daemon-EA580C?style=flat-square" alt="Rust Static Daemon" />
   <img src="https://img.shields.io/badge/Dual--Core-Mihomo%20%E2%86%94%20Meow--RS-0EA5E9?style=flat-square" alt="Dual-Core" />
   <img src="https://img.shields.io/badge/Android-17%20%C2%B7%20HyperOS%204-10B981?style=flat-square" alt="Android 17 HyperOS 4" />
@@ -90,7 +90,7 @@ flowchart LR
 
 ## Repository & Release ZIP Layout
 
-### Source Repository (`Helm v8.2.0`)
+### Source Repository (`Helm v8.3.0`)
 
 ```text
 Helm/
@@ -119,10 +119,10 @@ Helm/
 └── docs/control-commands.md      # helmctl CLI reference (CN)
 ```
 
-### Flashable Release Archive (`Helm_v8.2.0_release_*.zip` · 39 MB)
+### Flashable Release Archive (`Helm_v8.3.0_release_*.zip` · 39 MB)
 
 ```text
-Helm_v8.2.0_release.zip
+Helm_v8.3.0_release.zip
 ├── META-INF/                     # Flash installer metadata
 ├── Helm_service.sh               # 742 B
 ├── customize.sh                  # 7.7 KB
@@ -158,7 +158,7 @@ Helm_v8.2.0_release.zip
 
 ## Installation & Upgrade
 
-1. Download `Helm_v8.2.0_release_<timestamp>.zip` from [GitHub Releases](https://github.com/Xcge/Helm/releases/latest).
+1. Download `Helm_v8.3.0_release_<timestamp>.zip` from [GitHub Releases](https://github.com/Xcge/Helm/releases/latest).
 2. Flash in **KernelSU / Magisk / APatch** Manager and reboot. The installer automatically installs/updates the signed `Helm.apk`, enrolls its rootless UDS whitelist, preserves existing configs and custom rules, and hardens permissions.
 3. Open **Helm** → **Diagnostics → Config Transactions & Snapshots** → **Clash** → **Import Local File** (or edit subscription block) → **Dry-Run** → **Save & Apply**.
 4. Add the **Helm** Quick Settings tile for one-tap toggling. CLI reference: [docs/control-commands.md](./docs/control-commands.md).
@@ -181,7 +181,7 @@ Helm_v8.2.0_release.zip
 cd android && gradle testDebugUnitTest lintDebug
 ```
 
-Outputs: `dist/Helm_v8.2.0_release_<YYYYMMDD_HHMMSS>.zip` and `dist/Helm_8.2.0_<YYYYMMDD_HHMMSS>.apk`.
+Outputs: `dist/Helm_v8.3.0_release_<YYYYMMDD_HHMMSS>.zip` and `dist/Helm_8.3.0_<YYYYMMDD_HHMMSS>.apk`.
 
 ---
 

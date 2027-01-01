@@ -6,9 +6,9 @@ use thiserror::Error;
 
 use crate::model::HelmdConfig;
 
-/// 订阅区块开始锚点（对齐 `customize.sh:85` 与 `config.yaml:47`）。
+/// 订阅区块开始锚点（对应 `config.yaml` 订阅段落开头标记）。
 pub const SUB_BLOCK_START_MARKER: &str = "# 订阅地址相关";
-/// 订阅区块结束锚点前缀与后缀标记（对齐 `customize.sh:85` 与 `config.yaml:82`）。
+/// 订阅区块结束锚点前缀与后缀标记（对应 `config.yaml` 的 `profile:` 结束标记行）。
 pub const SUB_BLOCK_END_PREFIX: &str = "profile:";
 pub const SUB_BLOCK_END_ARROW: &str = "↑";
 

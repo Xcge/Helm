@@ -1,6 +1,4 @@
-//! 基于 Linux/Unix 内核 `flock(2)` 的 RAII 独占锁。
-//!
-//! 彻底替代旧版 `mkdir` + `sleep 1` 自旋锁：无 TOCTOU 窗口，进程异常被杀时由内核自动释放。
+//! 基于 Linux/Unix 内核 `flock(2)` 的 RAII 独占锁：无 TOCTOU 窗口，进程异常退出时由内核自动释放。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};

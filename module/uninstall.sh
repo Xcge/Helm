@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Helm v8.2 卸载清理壳：优先执行 helmctl emergency-clean 复位规则与 tether_offload，确保绝不断网。
+# Helm 卸载清理壳：优先执行 helmctl emergency-clean 复位规则与 tether_offload，确保绝不断网。
 
 HELMD_CTL="/data/adb/helm/bin/helmctl"
 HELMD_CFG="/data/adb/helm/helmd.toml"

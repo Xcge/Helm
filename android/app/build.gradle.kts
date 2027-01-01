@@ -12,8 +12,8 @@ android {
         applicationId = "com.helm.app"
         minSdk = 33
         targetSdk = 37
-        versionCode = 802000
-        versionName = "8.2.0"
+        versionCode = 803000
+        versionName = "8.3.0"
 
         ndk {
             abiFilters += "arm64-v8a"

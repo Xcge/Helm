@@ -17,12 +17,10 @@ use thiserror::Error;
 
 use crate::tx::{harden_dir_permissions, harden_file_permissions, NET_ADMIN_GID};
 
-const DIRECT_HEADER: &str = "# Helm v8.2 动态直连规则（由 helmd 自动托管，请勿手工修改）\n";
-const PROXY_HEADER: &str = "# Helm v8.2 动态代理规则（由 helmd 自动托管，请勿手工修改）\n";
-const PERMANENT_DIRECT_HEADER: &str =
-    "# Helm v8.2 永久直连规则（由 helmd 托管，不受一键恢复影响）\n";
-const PERMANENT_PROXY_HEADER: &str =
-    "# Helm v8.2 永久代理规则（由 helmd 托管，不受一键恢复影响）\n";
+const DIRECT_HEADER: &str = "# Helm 动态直连规则（由 helmd 自动托管，请勿手工修改）\n";
+const PROXY_HEADER: &str = "# Helm 动态代理规则（由 helmd 自动托管，请勿手工修改）\n";
+const PERMANENT_DIRECT_HEADER: &str = "# Helm 永久直连规则（由 helmd 托管，不受一键恢复影响）\n";
+const PERMANENT_PROXY_HEADER: &str = "# Helm 永久代理规则（由 helmd 托管，不受一键恢复影响）\n";
 const MAX_INACTIVE_AUDIT_RECORDS: usize = 200;
 
 static RECORD_SEQ: AtomicU64 = AtomicU64::new(1);

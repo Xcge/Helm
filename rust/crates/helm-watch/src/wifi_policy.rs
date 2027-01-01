@@ -1,7 +1,7 @@
 //! WiFi / 蜂窝自动旁路策略引擎。
 //!
 //! 优先解析已在 Android 17 真机实测返回明文 SSID/BSSID 的 `cmd wifi status`，
-//! 仅在必要时降级回 `dumpsys wifi`，彻底消除旧 `ctr.inotify` 的 115 行 `awk` 与多轮重试开销。
+//! 仅在必要时降级回 `dumpsys wifi`。
 
 use std::process::Command;
 
@@ -22,7 +22,7 @@ pub enum BypassDecision {
     Disabled,
     /// 允许代理正常工作（若先前处于旁路态，应恢复代理）。
     AllowProxy,
-    /// 通过 `NET_BYPASS` 链临时旁路（保留核心进程与常驻链）。
+    /// 通过在常驻目标链首插入 `NET_BYPASS` 注释 `RETURN` 规则实现临时旁路（保留核心进程与常驻链）。
     BypassByIptables,
     /// 通过停止核心 + `disarm` 门控实现旁路（适用于 TUN/MIXED 模式）。
     BypassByStopCore,
@@ -250,7 +250,7 @@ pub fn evaluate_network_policy(cfg: &NetworkControlConfig, wifi: &WifiSnapshot) 
         return bypass_action;
     }
 
-    // 3. SSID 过滤优先于 MAC 过滤（对齐原 box.config 约定）
+    // 3. SSID 过滤优先于 MAC 过滤
     if cfg.enable_ssid_filter {
         let current_ssid = wifi.ssid.as_deref().unwrap_or("");
         return match cfg.wifi_list_mode {

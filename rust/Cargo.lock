@@ -103,7 +103,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "helm-config"
-version = "8.2.0"
+version = "8.3.0"
 dependencies = [
  "ipnet",
  "rustix",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "helm-net"
-version = "8.2.0"
+version = "8.3.0"
 dependencies = [
  "helm-config",
  "helm-proto",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "helm-proc"
-version = "8.2.0"
+version = "8.3.0"
 dependencies = [
  "helm-config",
  "helm-proto",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "helm-proto"
-version = "8.2.0"
+version = "8.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "helm-watch"
-version = "8.2.0"
+version = "8.3.0"
 dependencies = [
  "helm-config",
  "rustix",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "helmd"
-version = "8.2.0"
+version = "8.3.0"
 dependencies = [
  "helm-config",
  "helm-net",

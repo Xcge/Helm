@@ -1,6 +1,6 @@
 //! Android `/data/system/packages.list` 内存 UID 解析缓存与 `block.list` 解析器。
 //!
-//! 一次性扫描并缓存包名 -> `app_id` 映射，彻底替代旧版逐包 `awk` 与 `pm list packages -U`。
+//! 一次性扫描并缓存包名 -> `app_id` 映射，避免逐包外部命令调用开销。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -166,7 +166,7 @@ impl PackageUidCache {
     /// 解析 `block.list` 中的包名列表，按活跃用户空间集合（默认 `[0]`）展开有效 UID。
     ///
     /// 若某条目显式写成 `<user_id>:<package_name>`，则仅针对指定用户空间计算；
-    /// 若写成纯 `<package_name>`（兼容原 `box.block`），则对 `user_ids` 中的每个用户空间生成对应 UID。
+    /// 若写成纯 `<package_name>`，则对 `user_ids` 中的每个用户空间生成对应 UID。
     pub fn resolve_block_packages(
         &self,
         packages: &[String],

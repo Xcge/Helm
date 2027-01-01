@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Helm v8.2 刷机包组装脚本（一体化打包 Rust helmd + mihomo/meow + 个人签名 Helm App APK）
+# Helm 刷机包组装脚本（一体化打包 Rust helmd + mihomo/meow + 个人签名 Helm App APK）
 # - 集成静态交叉编译产物 helmd（aarch64-unknown-linux-musl）
 # - 默认编译并用本地个人 keystore 签名 Android Release APK，打入包内 app/Helm.apk
 # - 支持 --skip-download、--mihomo-bin <path>、--with-meow、--meow-bin <path>、--apk <path>、--no-apk、--keystore <path>、--ks-pass-file <path>
@@ -24,7 +24,7 @@ WITH_MEOW=false
 MEOW_LOCAL_BIN=""
 APK_LOCAL_BIN=""
 NO_APK=false
-KEYSTORE_PATH="${HELM_KEYSTORE:-${REPO_ROOT}/.gemini-task/signing/surfing_release.jks}"
+KEYSTORE_PATH="${HELM_KEYSTORE:-${REPO_ROOT}/.gemini-task/signing/helm_release.jks}"
 KS_PASS_FILE="${HELM_KS_PASS_FILE:-${REPO_ROOT}/.gemini-task/signing/keystore.pass}"
 IS_ALPHA="${isAlpha:-true}"
 
@@ -153,7 +153,7 @@ else
         [ -f "${KS_PASS_FILE}" ] || { echo "错误：未找到 keystore 密码文件：${KS_PASS_FILE}（可通过 --ks-pass-file 指定）" >&2; exit 1; }
 
         app_ver="$(grep -E 'versionName\s*=' "${REPO_ROOT}/android/app/build.gradle.kts" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
-        [ -n "${app_ver}" ] || app_ver="8.2.0"
+        [ -n "${app_ver}" ] || app_ver="8.3.0"
 
         echo "编译 Android Release APK (v${app_ver})..."
         if [ -x "${REPO_ROOT}/android/gradlew" ]; then

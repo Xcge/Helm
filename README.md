@@ -5,7 +5,7 @@
 <p><strong>Rust 原生重构 · 双核秒级热插拔 · 极致轻快与零妥协安全</strong></p>
 
 <p>
-  <img src="https://img.shields.io/badge/Helm-v8.2.0-2563EB?style=flat-square" alt="Helm v8.2.0" />
+  <img src="https://img.shields.io/badge/Helm-v8.3.0-2563EB?style=flat-square" alt="Helm v8.3.0" />
   <img src="https://img.shields.io/badge/Core-Rust%20Static%20Daemon-EA580C?style=flat-square" alt="Rust Static Daemon" />
   <img src="https://img.shields.io/badge/Dual--Core-Mihomo%20%E2%86%94%20Meow--RS-0EA5E9?style=flat-square" alt="Dual-Core" />
   <img src="https://img.shields.io/badge/Android-17%20%C2%B7%20HyperOS%204-10B981?style=flat-square" alt="Android 17 HyperOS 4" />
@@ -90,7 +90,7 @@ flowchart LR
 
 ## 项目架构与刷机包文件树
 
-### 源码仓库结构（Helm v8.2.0）
+### 源码仓库结构（Helm v8.3.0）
 
 ```text
 Helm/
@@ -119,10 +119,10 @@ Helm/
 └── docs/control-commands.md      # helmctl 命令行运维与排障手册
 ```
 
-### 一体化刷机包产物（`Helm_v8.2.0_release_*.zip` · 39 MB）
+### 一体化刷机包产物（`Helm_v8.3.0_release_*.zip` · 39 MB）
 
 ```text
-Helm_v8.2.0_release.zip
+Helm_v8.3.0_release.zip
 ├── META-INF/                     # 刷机引导元数据
 ├── Helm_service.sh               # 742 B
 ├── customize.sh                  # 7.7 KB
@@ -159,7 +159,7 @@ Helm_v8.2.0_release.zip
 ## 安装与升级
 
 1. **刷入一体化 Root 模块**：
-   - 从 [GitHub Releases](https://github.com/Xcge/Helm/releases/latest) 下载 `Helm_v8.2.0_release_<时间戳>.zip`。
+   - 从 [GitHub Releases](https://github.com/Xcge/Helm/releases/latest) 下载 `Helm_v8.3.0_release_<时间戳>.zip`。
    - 在 **KernelSU / Magisk / APatch** 管理器中刷入并重启。
    - 安装脚本会自动安装/更新内置签名 `Helm.apk`、写入免 Root UDS 证书白名单、无损保留已有配置与个人自定义规则，并固化目录权限。
 2. **导入订阅 / 配置**：
@@ -186,7 +186,7 @@ Helm_v8.2.0_release.zip
 cd android && gradle testDebugUnitTest lintDebug
 ```
 
-产物输出至 `dist/Helm_v8.2.0_release_<YYYYMMDD_HHMMSS>.zip` 与 `dist/Helm_8.2.0_<YYYYMMDD_HHMMSS>.apk`。
+产物输出至 `dist/Helm_v8.3.0_release_<YYYYMMDD_HHMMSS>.zip` 与 `dist/Helm_8.3.0_<YYYYMMDD_HHMMSS>.apk`。
 
 ---
 

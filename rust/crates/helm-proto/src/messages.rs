@@ -164,7 +164,7 @@ pub enum CoreState {
     Stopping,
 }
 
-/// 防火墙规则生命周期阶段（对齐旧版 `iptables.phase`）。
+/// 防火墙规则生命周期阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FirewallPhase {
@@ -392,8 +392,8 @@ pub struct AppUidEntry {
     pub app_id: u32,
     pub user_id: u32,
     pub effective_uid: u32,
-    /// v8.1 新增：由 `helmd` 基于 `packages.list` `seinfo` 与 `/data/app` 可靠判定。
-    /// 旧版 `helmd` 不返回该字段时客户端反序列化为 `None`，触发兼容兜底。
+    /// 由 `helmd` 基于 `packages.list` `seinfo` 与 `/data/app` 判定是否为系统应用；
+    /// 缺失时客户端反序列化为 `None` 并走默认兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_system: Option<bool>,
 }

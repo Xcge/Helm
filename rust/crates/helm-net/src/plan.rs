@@ -267,7 +267,7 @@ pub fn build_rule_plan(
         append_redirect_fake_udp_reject(cfg, ctx, &mut plan.v4);
     }
 
-    // UID 断网链（HELM_BLOCK，替代 box.block）
+    // UID 断网链（HELM_BLOCK）
     if !ctx.block_uids.is_empty() {
         append_helm_block(&ctx.block_uids, &mut plan.v4, IpFamily::V4);
         append_helm_block(&ctx.block_uids, &mut plan.v6, IpFamily::V6);

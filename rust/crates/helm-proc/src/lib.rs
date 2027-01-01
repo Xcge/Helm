@@ -1,6 +1,4 @@
 //! Helm 代理核心进程管理、内核 `flock` 锁、定长日志轮转与私有 UDS 控制面客户端。
-//!
-//! 替代旧版 `box.service`、`service.lock`、`curl` 以及无上限增长的 `run.log` / `iptables.log`。
 
 pub mod api_client;
 pub mod config_translate;

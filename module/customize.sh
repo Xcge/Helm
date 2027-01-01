@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Helm v8.2 极简纯净安装/升级壳（Magisk / KernelSU / APatch）
+# Helm 极简纯净安装/升级壳（Magisk / KernelSU / APatch）
 # 全新安装自动初始化 /data/adb/helm 与默认 helmd.toml；已有 Helm 时原子无损更新二进制并保留用户配置。
 
 SKIPUNZIP=1
@@ -37,7 +37,7 @@ atomic_install_bin() {
 }
 
 if [ ! -d "${HELM_PATH}" ]; then
-    ui_print "- 全新安装 Helm v8.2 (Rust Core)..."
+    ui_print "- 全新安装 Helm (Rust Core)..."
     mv "${MODPATH}/helm" /data/adb/ || abort "Error: 初始化 ${HELM_PATH} 失败"
     /system/bin/mkdir -p "${HELM_PATH}/run" "${HELM_PATH}/.snapshots" "${CLASH_DIR}/proxies" "${CLASH_DIR}/etc" "${CLASH_DIR}/rules"
     chmod 0755 "${BIN_PATH}/helmd" || abort "Error: 设置 helmd 权限失败"
@@ -134,4 +134,4 @@ set_perm "${service_dir}/Helm_service.sh" 0 0 0700
 chcon -R u:object_r:system_file:s0 "${BIN_PATH}" 2>/dev/null || true
 
 rm -f "${MODPATH}/customize.sh"
-ui_print "- Helm v8.2 (Rust Core) 安装完成，重启后生效！"
+ui_print "- Helm (Rust Core) 安装完成，重启后生效！"
